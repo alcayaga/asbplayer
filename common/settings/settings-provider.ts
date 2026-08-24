@@ -397,9 +397,7 @@ export const textSubtitleSettingsForTrack = (
 
     if (track === 0 || track > subtitleSettings.subtitleTracksV2.length) {
         return track === 0
-            ? (Object.fromEntries(
-                  textSubtitleSettingsKeys.map((k) => [k, subtitleSettings[k]])
-              ) as unknown as TextSubtitleSettings)
+            ? Object.fromEntries(textSubtitleSettingsKeys.map((k) => [k, subtitleSettings[k]]))
             : defaultTextSubtitleSettingsForTrack(subtitleSettings, track);
     }
 
