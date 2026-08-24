@@ -273,7 +273,7 @@ it('maps CardModel data into export params in exportCard', async () => {
                 audio: { filename: 'asbp_episode_1000.mp3', data: 'audio-base64', fields: ['Audio'] },
                 picture: { filename: 'asbp_episode_1000.jpeg', data: 'image-base64', fields: ['Image'] },
                 fields: {
-                    Sentence: extractText(card.subtitle, card.surroundingSubtitles).replaceAll('\n', '<br>'),
+                    Sentence: extractText(card.subtitle, card.surroundingSubtitles, 0).replaceAll('\n', '<br>'),
                     Track1: extractText(card.subtitle, card.surroundingSubtitles, 0),
                     Track2: extractText(card.subtitle, card.surroundingSubtitles, 1),
                     Track3: extractText(card.subtitle, card.surroundingSubtitles, 2),

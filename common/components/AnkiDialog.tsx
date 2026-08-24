@@ -337,7 +337,7 @@ const AnkiDialog = ({
     } = card;
 
     useEffect(() => {
-        setText(initialText ?? extractText(card.subtitle, card.surroundingSubtitles) ?? '');
+        setText(initialText ?? extractText(card.subtitle, card.surroundingSubtitles, 0) ?? '');
         setDefinition(initialDefinition ?? '');
         setWord(initialWord ?? '');
         setSource(initialSource ?? `${card.subtitleFileName} (${humanReadableTime(card.subtitle.start)})`);

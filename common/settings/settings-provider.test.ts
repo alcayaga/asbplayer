@@ -138,7 +138,7 @@ const subtitleSettings = {
             subtitleBackgroundOpacity: 0,
             subtitleFontFamily: 'ToppanBunkyuMidashiGothicStdN-ExtraBold',
             subtitleBlur: true,
-            subtitleAlignment: 'bottom' as SubtitleAlignment,
+            subtitleAlignment: 'top' as SubtitleAlignment,
             subtitleCustomStyles: [],
         },
     ],
@@ -161,7 +161,7 @@ it('calculates diff for text subtitle settings', () => {
                 subtitleBackgroundOpacity: 0,
                 subtitleFontFamily: 'ToppanBunkyuMidashiGothicStdN-ExtraBold',
                 subtitleBlur: true,
-                subtitleAlignment: 'bottom',
+                subtitleAlignment: 'top',
                 subtitleCustomStyles: [],
             },
             {
@@ -198,7 +198,7 @@ it('calculates diff for text subtitle settings', () => {
                 subtitleBackgroundOpacity: 0,
                 subtitleFontFamily: 'ToppanBunkyuMidashiGothicStdN-ExtraBold',
                 subtitleBlur: true,
-                subtitleAlignment: 'bottom',
+                subtitleAlignment: 'top',
                 subtitleCustomStyles: [],
             },
         ],
@@ -236,7 +236,7 @@ it('targets correct values for text subtitle ', () => {
         subtitleBackgroundOpacity: 0,
         subtitleFontFamily: 'ToppanBunkyuMidashiGothicStdN-ExtraBold',
         subtitleBlur: true,
-        subtitleAlignment: 'bottom',
+        subtitleAlignment: 'top',
         subtitleCustomStyles: [],
     });
 });

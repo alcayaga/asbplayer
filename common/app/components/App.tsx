@@ -633,7 +633,7 @@ function App({
                     }
 
                     void handleAnkiDialogProceed({
-                        text: extractText(card.subtitle, card.surroundingSubtitles),
+                        text: extractText(card.subtitle, card.surroundingSubtitles, 0),
                         track1: extractText(card.subtitle, card.surroundingSubtitles, 0),
                         track2: extractText(card.subtitle, card.surroundingSubtitles, 1),
                         track3: extractText(card.subtitle, card.surroundingSubtitles, 2),

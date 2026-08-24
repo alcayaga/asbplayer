@@ -25,6 +25,7 @@ import type {
 import {
     changeForTextSubtitleSetting,
     textSubtitleSettingsForTrack,
+    defaultTextSubtitleSettingsForTrack,
     PauseOnHoverMode,
     allTextSubtitleSettings,
     TokenState,
@@ -1947,7 +1948,11 @@ export default function VideoPlayer({
         parent?.document?.body !== undefined &&
         parent.document.body.clientWidth === document.body.clientWidth;
 
-    const subtitleAlignmentForTrack = (track: number) => subtitleAlignments[track] ?? subtitleAlignments[0];
+    const subtitleAlignmentForTrack = (track: number) => {
+        return track < subtitleAlignments.length
+            ? subtitleAlignments[track]
+            : defaultTextSubtitleSettingsForTrack(subtitleSettings, track).subtitleAlignment;
+    };
     const elementForSubtitle = (subtitle: IndexedSubtitleModel) => (
         <CachedShowingSubtitle
             key={subtitle.index}

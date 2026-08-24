@@ -352,6 +352,18 @@ export const allTextSubtitleSettings = (subtitleSettings: SubtitleSettings) => {
 
     return textSettings;
 };
+export const defaultTextSubtitleSettingsForTrack = (
+    settings: SubtitleSettings,
+    track: number
+): TextSubtitleSettings => {
+    const fallback = Object.fromEntries(
+        textSubtitleSettingsKeys.map((k) => [k, settings[k]])
+    ) as unknown as TextSubtitleSettings;
+    if (track === 1) {
+        return { ...fallback, subtitleAlignment: 'top' };
+    }
+    return fallback;
+};
 
 export const textSubtitleSettingsForTrack = (
     subtitleSettings: SubtitleSettings,
@@ -384,7 +396,11 @@ export const textSubtitleSettingsForTrack = (
     }
 
     if (track === 0 || track > subtitleSettings.subtitleTracksV2.length) {
-        return Object.fromEntries(textSubtitleSettingsKeys.map((k) => [k, subtitleSettings[k]]));
+        return track === 0
+            ? (Object.fromEntries(
+                  textSubtitleSettingsKeys.map((k) => [k, subtitleSettings[k]])
+              ) as unknown as TextSubtitleSettings)
+            : defaultTextSubtitleSettingsForTrack(subtitleSettings, track);
     }
 
     return subtitleSettings.subtitleTracksV2[track - 1];
@@ -416,10 +432,9 @@ export const changeForTextSubtitleSetting = (
 
     // Change setting for track >= 1 (nested subtitleTracks setting)
     const newSubtitleTracks = [...subtitleSettings.subtitleTracksV2];
-    const firstTrack = textSubtitleSettingsForTrack(subtitleSettings, 0) as TextSubtitleSettings;
 
     while (newSubtitleTracks.length < track) {
-        newSubtitleTracks.push(firstTrack);
+        newSubtitleTracks.push(defaultTextSubtitleSettingsForTrack(subtitleSettings, newSubtitleTracks.length + 1));
     }
 
     newSubtitleTracks[track - 1] = {
@@ -430,7 +445,7 @@ export const changeForTextSubtitleSetting = (
     let removeFromEnd = 0;
 
     for (let i = newSubtitleTracks.length - 1; i >= 0; --i) {
-        if (!deepEquals(firstTrack, newSubtitleTracks[i])) {
+        if (!deepEquals(defaultTextSubtitleSettingsForTrack(subtitleSettings, i + 1), newSubtitleTracks[i])) {
             break;
         }
 
@@ -447,7 +462,7 @@ export const changeForTextSubtitleSetting = (
 export const textSubtitleSettingsAreDirty = (settings: SubtitleSettings, track: number) => {
     return (
         track !== 0 &&
-        !deepEquals(textSubtitleSettingsForTrack(settings, 0), textSubtitleSettingsForTrack(settings, track))
+        !deepEquals(defaultTextSubtitleSettingsForTrack(settings, track), textSubtitleSettingsForTrack(settings, track))
     );
 };
 

@@ -18,6 +18,7 @@ import {
     changeForTextSubtitleSetting,
     textSubtitleSettingsAreDirty,
     textSubtitleSettingsForTrack,
+    defaultTextSubtitleSettingsForTrack,
 } from '@project/common/settings';
 import { isNumeric } from '@project/common/util';
 import Typography from '@mui/material/Typography';
@@ -182,7 +183,7 @@ const SubtitleAppearanceSettingsTab: React.FC<Props> = ({
 
     const handleResetSubtitleTrack = useCallback(() => {
         const diff = changeForTextSubtitleSetting(
-            textSubtitleSettingsForTrack(settings, 0),
+            defaultTextSubtitleSettingsForTrack(settings, selectedSubtitleAppearanceTrack!),
             settings,
             selectedSubtitleAppearanceTrack
         );
