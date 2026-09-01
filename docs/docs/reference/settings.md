@@ -128,11 +128,11 @@ How long to wait after the target subtitle appears before taking the screenshot.
 
 ### Surrounding subtitles count radius {#surrounding-subtitles-count-radius}
 
-At the bottom of **Anki Export Dialog** there's a slider which can be used to adjust the selected time interval. The slider includes surrounding subtitles as additional context. This setting controls limits the number of those surrounding subtitles.
+At the bottom of **Anki Export Dialog** there's a timeline slider which can be used to adjust the selected time interval. The timeline slider includes surrounding subtitles as additional context. This setting controls limits the number of those surrounding subtitles.
 
 ### Surrounding subtitles time radius {#surrounding-subtitles-time-radius}
 
-At the bottom of **Anki Export Dialog** there's a slider which can be used to adjust the selected time interval. The slider includes surrounding subtitles as additional context. This setting controls the size of the allowed time interval around the target subtitle, for those surrounding subtitles.
+At the bottom of **Anki Export Dialog** there's a timeline slider which can be used to adjust the selected time interval. The timeline slider includes surrounding subtitles as additional context. This setting controls the size of the allowed time interval around the target subtitle, for those surrounding subtitles.
 
 ## <a href={new URL('?view=settings#subtitle-appearance', project.urls.app).href}>Subtitle appearance</a> {#subtitle-appearance}
 
