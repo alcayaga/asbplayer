@@ -2,7 +2,7 @@ import type { AsbplayerSettings, KeyBindName } from '@project/common/settings';
 import { useTranslation } from 'react-i18next';
 import { isMacOs } from 'react-device-detect';
 import { makeStyles, useTheme } from '@mui/styles';
-import type { Theme } from '@mui/material';
+import type { Theme } from '@mui/material/styles';
 import { useOutsideClickListener } from '@project/common/hooks';
 import hotkeys from 'hotkeys-js';
 import Grid2 from '@mui/material/Grid2';
@@ -56,6 +56,7 @@ const keyBindSectionByName: { [key in KeyBindName]: KeyboardShortcutSection } = 
     moveBottomSubtitlesDown: 'subtitles',
     moveTopSubtitlesUp: 'subtitles',
     moveTopSubtitlesDown: 'subtitles',
+    copyCurrentSubtitle: 'subtitles',
     copySubtitle: 'mining',
     ankiExport: 'mining',
     updateLastCard: 'mining',
@@ -558,6 +559,10 @@ const KeyboardShortcutsSettingsTab: React.FC<Props> = ({
             },
             moveTopSubtitlesDown: {
                 label: t('binds.moveTopSubtitlesDown'),
+                boundViaBrowser: false,
+            },
+            copyCurrentSubtitle: {
+                label: t('binds.copyCurrentSubtitle'),
                 boundViaBrowser: false,
             },
             openStatistics: {

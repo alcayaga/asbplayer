@@ -2,6 +2,8 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type projectConfig from '../project.json';
+import { DOCS_SOURCE_DIR, localeTreeDir, walkFiles } from './docs-i18n-files.ts';
+import { docsLocale } from './docs-locales.ts';
 
 type Project = typeof projectConfig;
 
@@ -16,42 +18,9 @@ function ankiPointVersion(version: string): number {
     return Number(year) * 10000 + Number(month) * 100 + Number(patch);
 }
 
-function withPythonProjectMetadata(contents: string, addon: Project['releases']['ankiAddon']): string {
-    const values = { name: addon.package, version: addon.version };
-    let inProject = false;
-    const replacements = { name: 0, version: 0 };
-    const updated = contents
-        .split('\n')
-        .map((line) => {
-            if (/^\s*\[/.test(line)) inProject = /^\s*\[project\]\s*(?:#.*)?$/.test(line);
-            if (!inProject) return line;
-            const field = /^(\s*(name|version)\s*=\s*)(?:"[^"]*"|'[^']*')(\s*(?:#.*)?)$/.exec(line);
-            if (!field) return line;
-            const key = field[2] as keyof typeof values;
-            replacements[key]++;
-            return `${field[1]}${JSON.stringify(values[key])}${field[3]}`;
-        })
-        .join('\n');
-    for (const [key, count] of Object.entries(replacements)) {
-        if (count !== 1) throw new Error(`Expected exactly one [project] ${key} in plugins/anki/pyproject.toml`);
-    }
-    return updated;
-}
-
-export function generatedProjectFiles(project: Project): Record<string, string> {
-    const { webSocket, ankiConnect } = project.services;
+export function ankiAddonFiles(project: Project): Record<string, string> {
+    const { webSocket } = project.services;
     return {
-        'common/extension.json': json({
-            latest: {
-                version: project.releases.extension.publishedVersion,
-                url: `${project.urls.repo}/releases/tag/${encodeURIComponent(project.releases.extension.releaseTag.replaceAll('{{version}}', project.releases.extension.publishedVersion))}`,
-            },
-            languages: project.languages.map(({ code, version }) => ({
-                code,
-                url: project.languageUrl.replaceAll('{{language}}', code),
-                version,
-            })),
-        }),
         'plugins/anki/asbplayer-addon/config.json': json({
             enabled: true,
             port: webSocket.port,
@@ -82,6 +51,72 @@ export function generatedProjectFiles(project: Project): Record<string, string> 
             '    - `2` = Update last card',
             '',
         ].join('\n'),
+    };
+}
+
+export function withPythonProjectMetadata(contents: string, addon: Project['releases']['ankiAddon']): string {
+    const values = { name: addon.package, version: addon.version };
+    let inProject = false;
+    const replacements = { name: 0, version: 0 };
+    const updated = contents
+        .split('\n')
+        .map((line) => {
+            if (/^\s*\[/.test(line)) inProject = /^\s*\[project\]\s*(?:#.*)?$/.test(line);
+            if (!inProject) return line;
+            const field = /^(\s*(name|version)\s*=\s*)(?:"[^"]*"|'[^']*')(\s*(?:#.*)?)$/.exec(line);
+            if (!field) return line;
+            const key = field[2] as keyof typeof values;
+            replacements[key]++;
+            return `${field[1]}${JSON.stringify(values[key])}${field[3]}`;
+        })
+        .join('\n');
+    for (const [key, count] of Object.entries(replacements)) {
+        if (count !== 1) throw new Error(`Expected exactly one [project] ${key} in plugins/anki/pyproject.toml`);
+    }
+    return updated;
+}
+
+function withDevelopmentEngines(contents: string, development: Project['development']): string {
+    const manifest = JSON.parse(contents);
+    manifest.devEngines = {
+        ...manifest.devEngines,
+        runtime: {
+            ...manifest.devEngines?.runtime,
+            name: 'node',
+            version: `^${development.node}`,
+            onFail: 'error',
+        },
+        packageManager: {
+            ...manifest.devEngines?.packageManager,
+            name: 'pnpm',
+            version: development.pnpm,
+            onFail: 'error',
+        },
+    };
+    return json(manifest);
+}
+
+export function generatedProjectFiles(project: Project): Record<string, string> {
+    for (const tool of ['node', 'pnpm'] as const) {
+        if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(project.development[tool])) {
+            throw new Error(`development.${tool} must use an exact major.minor.patch version`);
+        }
+    }
+    const { webSocket, ankiConnect } = project.services;
+    return {
+        '.nvmrc': `${project.development.node}\n`,
+        'common/extension.json': json({
+            latest: {
+                version: project.releases.extension.publishedVersion,
+                url: `${project.urls.repo}/releases/tag/${encodeURIComponent(project.releases.extension.releaseTag.replaceAll('{{version}}', project.releases.extension.publishedVersion))}`,
+            },
+            languages: project.languages.map(({ code, version }) => ({
+                code,
+                url: project.languageUrl.replaceAll('{{language}}', code),
+                version,
+            })),
+        }),
+        ...ankiAddonFiles(project),
         'scripts/web-socket-server/project_config.go': [
             '// Code generated by scripts/sync-project-config.ts; DO NOT EDIT.',
             '',
@@ -171,10 +206,41 @@ function missingLanguageFiles(root: string, languages: Project['languages']): Re
     return generated;
 }
 
+/**
+ * Seed the docs locale trees for every configured language: copy docs/docs
+ * verbatim as untranslated English for any file missing from a locale tree.
+ * Seed-when-missing only: existing (translated) files are never overwritten,
+ * like missingLanguageFiles above.
+ */
+function seedDocsLocaleTrees(root: string, languages: Project['languages']): Record<string, string> {
+    const sourceDir = join(root, DOCS_SOURCE_DIR);
+    const sourceFiles = walkFiles(sourceDir) ?? [];
+    const generated: Record<string, string> = {};
+    for (const language of languages) {
+        if (language.code === 'en') continue;
+        const treeDir = localeTreeDir(docsLocale(language.code));
+        for (const file of sourceFiles) {
+            const contents = readOptional(join(sourceDir, file))!;
+            if (file.endsWith('.json') || readOptional(join(root, treeDir, file)) === undefined) {
+                generated[`${treeDir}/${file}`] = contents;
+            }
+        }
+    }
+    return generated;
+}
+
 /** Check or update packaged config without requiring the repository at runtime. */
 export function syncProjectConfig(root: string, check = false): string[] {
     const project: Project = JSON.parse(readFileSync(join(root, 'project.json'), 'utf8'));
-    const generated = { ...generatedProjectFiles(project), ...missingLanguageFiles(root, project.languages) };
+    const generated = {
+        ...generatedProjectFiles(project),
+        ...missingLanguageFiles(root, project.languages),
+        ...seedDocsLocaleTrees(root, project.languages),
+    };
+    generated['package.json'] = withDevelopmentEngines(
+        readFileSync(join(root, 'package.json'), 'utf8'),
+        project.development
+    );
     const pythonProject = 'plugins/anki/pyproject.toml';
     generated[pythonProject] = withPythonProjectMetadata(
         readFileSync(join(root, pythonProject), 'utf8'),

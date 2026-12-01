@@ -1,10 +1,15 @@
+import { v4 as uuid } from 'uuid';
+import SubtitleReader from '@project/common/subtitle-reader/subtitle-reader';
+import { streamSubtitles } from '@project/extension/src/services/progressive-subtitles';
+import { pgsParserWorkerFactory } from '@project/extension/src/services/pgs-parser-worker-factory';
 import project from '@project/common/project';
-import { arrayEquals } from '@project/common/util';
+import { arrayEquals, emptySubtitleSlotId } from '@project/common/util';
 import { asbError, asbTrace } from '@project/common/util/log';
 import type {
     ActiveProfileMessage,
     ConfirmedVideoDataSubtitleTrack,
     OpenAsbplayerSettingsMessage,
+    LoadableSubtitleTrack,
     SerializedSubtitleFile,
     SettingsUpdatedMessage,
     VideoData,
@@ -64,6 +69,22 @@ type RequestSubtitlesOptions =
     | { readonly kind: 'reload'; readonly videoChanged: boolean }
     | { readonly kind: 'refresh-open-picker' };
 
+const subtitleParsingSettingsKeys = [
+    'subtitleRegexFilter',
+    'subtitleRegexFilterTextReplacement',
+    'subtitleHtml',
+    'convertNetflixRuby',
+] as const;
+
+type SubtitleParsingSettings = Pick<AsbplayerSettings, (typeof subtitleParsingSettingsKeys)[number]>;
+
+type SubtitleLoad = {
+    controller: AbortController;
+    location: string;
+    // Kept after EOF so parsing settings can restart the selected URLs without retaining the response text.
+    selection?: { tracks: ConfirmedVideoDataSubtitleTrack[]; syncWithAsbplayerId?: string };
+};
+
 const fetchDataForLanguageOnDemand = (language: string): Promise<VideoData> => {
     return new Promise((resolve) => {
         const listener = (event: Event) => {
@@ -98,6 +119,8 @@ export default class VideoDataSyncController {
     private _dataReceivedListener?: (event: Event) => void;
     private _dataReceivedEventTarget?: EventTarget;
     private _isTutorial: boolean;
+    private _subtitleLoad?: SubtitleLoad;
+    private _subtitleParsingSettings?: SubtitleParsingSettings;
 
     constructor(context: Binding, settings: SettingsProvider) {
         this._context = context;
@@ -105,7 +128,7 @@ export default class VideoDataSyncController {
         this._autoSync = false;
         this._lastLanguagesSynced = {};
         this._emptySubtitle = {
-            id: '-',
+            id: emptySubtitleSlotId,
             language: '-',
             url: '-',
             label: i18n.t('extension.videoDataSync.emptySubtitleTrack'),
@@ -125,6 +148,7 @@ export default class VideoDataSyncController {
     }
 
     unbind() {
+        this.cancelSubtitleLoad({ clearSubtitles: false });
         if (this._dataReceivedListener) {
             this._dataReceivedEventTarget?.removeEventListener(
                 'asbplayer-synced-data',
@@ -142,9 +166,18 @@ export default class VideoDataSyncController {
         this._frame.unbind();
     }
 
-    updateSettings({ streamingAutoSync, streamingLastLanguagesSynced }: AsbplayerSettings) {
-        this._autoSync = streamingAutoSync;
-        this._lastLanguagesSynced = streamingLastLanguagesSynced;
+    updateSettings(settings: AsbplayerSettings) {
+        const previous = this._subtitleParsingSettings;
+        this._subtitleParsingSettings = settings;
+        this._autoSync = settings.streamingAutoSync;
+        this._lastLanguagesSynced = settings.streamingLastLanguagesSynced;
+        const selection = this._subtitleLoad?.selection;
+        if (selection && previous && subtitleParsingSettingsKeys.some((key) => previous[key] !== settings[key])) {
+            void this._syncDataArray(selection.tracks, {
+                isNewSource: false,
+                syncWithAsbplayerId: selection.syncWithAsbplayerId,
+            });
+        }
 
         if (this._frame.clientIfLoaded !== undefined) {
             void this._context.settings
@@ -175,6 +208,12 @@ export default class VideoDataSyncController {
     }
 
     async requestSubtitles(request: RequestSubtitlesOptions) {
+        if (
+            request.kind === 'reload' &&
+            (request.videoChanged || (this._subtitleLoad && this._subtitleLoad.location !== window.location.href))
+        ) {
+            this.cancelSubtitleLoad({ clearSubtitles: false });
+        }
         if (!this._context.hasPageScript) {
             return;
         }
@@ -280,8 +319,8 @@ export default class VideoDataSyncController {
         const autoSelectedTrackIds = this._isTutorial
             ? // '1' is the ID of the non-empty track in the tutorial
               // See asbplayer-tutorial-page.ts
-              ['1', '-', '-']
-            : autoSelectedTracks.map((subtitle) => subtitle.id || '-');
+              ['1', emptySubtitleSlotId, emptySubtitleSlotId]
+            : autoSelectedTracks.map((subtitle) => subtitle.id || emptySubtitleSlotId);
         const defaultCheckboxState = !this._isTutorial && subs.completeMatch;
         const themeType = await this._context.settings.getSingle('themeType');
         const profilesPromise = this._context.settings.profiles();
@@ -555,18 +594,29 @@ export default class VideoDataSyncController {
 
                         const data = confirmMessage.data;
 
-                        dataWasSynced = await this._syncDataArray(data, confirmMessage.syncWithAsbplayerId);
+                        dataWasSynced = await this._syncDataArray(data, {
+                            isNewSource: true,
+                            syncWithAsbplayerId: confirmMessage.syncWithAsbplayerId,
+                        });
                     } else if ('openFile' === message.command) {
+                        dataWasSynced = false;
+                        const load = this._beginSubtitleLoad({ clearSubtitles: true });
                         const openFileMessage = message as VideoDataUiBridgeOpenFileMessage;
-                        const subtitles = openFileMessage.subtitles;
+                        const subtitleFiles = openFileMessage.subtitles;
 
                         try {
-                            await this._syncSubtitles(subtitles, false);
+                            await this._syncSubtitles(
+                                subtitleFiles.map((subtitleFile) => ({ fileParts: [subtitleFile] })),
+                                load.controller.signal,
+                                undefined
+                            );
                             dataWasSynced = true;
                         } catch (e) {
-                            if (e instanceof Error) {
+                            if (!load.controller.signal.aborted && e instanceof Error) {
                                 await this._reportError(e.message);
                             }
+                        } finally {
+                            if (this._subtitleLoad === load) this._subtitleLoad = undefined;
                         }
                     }
 
@@ -656,89 +706,187 @@ export default class VideoDataSyncController {
         this._wasPaused = undefined;
     }
 
-    private async _syncData(data: VideoDataSubtitleTrack[]) {
-        try {
-            const subtitles: SerializedSubtitleFile[] = [];
-
-            for (let i = 0; i < data.length; i++) {
-                const { extension, url, language, file } = data[i];
-                const subtitleFiles = await this._subtitlesForUrl(
-                    this._defaultVideoName(this._syncedData?.basename, data[i]),
-                    language,
-                    extension,
-                    url!,
-                    file !== undefined
-                );
-                if (subtitleFiles !== undefined) {
-                    subtitles.push(...subtitleFiles);
-                }
-            }
-
-            await this._syncSubtitles(
-                subtitles,
-                data.some((track) => typeof track.url === 'object')
-            );
-            return true;
-        } catch (error) {
-            if (typeof (error as Error).message !== 'undefined') {
-                await this._reportError(`Data Sync failed: ${(error as Error).message}`);
-            }
-
-            return false;
+    cancelSubtitleLoad({ clearSubtitles }: { clearSubtitles: boolean }) {
+        const load = this._subtitleLoad;
+        load?.controller.abort();
+        this._subtitleLoad = undefined;
+        if (clearSubtitles && load?.selection) {
+            this._context.updateSubtitleSource({ type: 'snapshot', tracks: [] });
         }
     }
 
-    private async _syncDataArray(data: ConfirmedVideoDataSubtitleTrack[], syncWithAsbplayerId?: string) {
-        try {
-            const subtitles: SerializedSubtitleFile[] = [];
-
-            for (let i = 0; i < data.length; i++) {
-                const { name, language, extension, url, file } = data[i];
-                const subtitleFiles = await this._subtitlesForUrl(name, language, extension, url!, file !== undefined);
-                if (subtitleFiles !== undefined) {
-                    subtitles.push(...subtitleFiles);
-                }
-            }
-
-            await this._syncSubtitles(
-                subtitles,
-                data.some((track) => typeof track.url === 'object'),
-                syncWithAsbplayerId
-            );
-            return true;
-        } catch (error) {
-            if (typeof (error as Error).message !== 'undefined') {
-                await this._reportError(`Data Sync failed: ${(error as Error).message}`);
-            }
-
-            return false;
-        }
+    private _beginSubtitleLoad({ clearSubtitles }: { clearSubtitles: boolean }): SubtitleLoad {
+        // A refresh retains the active selection until its replacement is ready, including while fetching companions.
+        const selection = clearSubtitles ? undefined : this._subtitleLoad?.selection;
+        this.cancelSubtitleLoad({ clearSubtitles });
+        const load = { controller: new AbortController(), location: window.location.href, selection };
+        this._subtitleLoad = load;
+        return load;
     }
 
-    private async _syncSubtitles(
-        serializedFiles: SerializedSubtitleFile[],
-        flatten: boolean,
-        syncWithAsbplayerId?: string
-    ) {
-        const files: File[] = await Promise.all(
-            serializedFiles.map(async (f) => new File([base64ToBlob(f.base64, 'text/plain')], f.name))
+    private _syncData(data: VideoDataSubtitleTrack[]) {
+        return this._syncDataArray(
+            data.map((track) => ({
+                ...track,
+                name: this._defaultVideoName(this._syncedData?.basename, track),
+            })),
+            { isNewSource: true }
         );
-        const startedAt = performance.now();
-        const fileCount = files.length;
-        const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+    }
+
+    private async _syncDataArray(
+        data: ConfirmedVideoDataSubtitleTrack[],
+        options: { isNewSource: boolean; syncWithAsbplayerId?: string }
+    ) {
+        const load = this._beginSubtitleLoad({ clearSubtitles: options.isNewSource });
+        const { syncWithAsbplayerId } = options;
+        const { signal } = load.controller;
+        const progressive = data.some((track) => track.progressive);
         try {
-            await this._context.loadSubtitles(files, flatten, syncWithAsbplayerId);
+            const tracks: LoadableSubtitleTrack<SerializedSubtitleFile>[] = [];
+            for (const track of data) {
+                const { name, language, extension, file } = track;
+                const url = track.url ?? (file !== undefined ? URL.createObjectURL(file) : undefined);
+                // Progressive sources use track names for export; don't give unselected slots a filename.
+                const fileParts =
+                    track.progressive || (progressive && url === '-')
+                        ? []
+                        : await this._subtitleFilePartsForUrl(
+                              name,
+                              language,
+                              extension,
+                              url!,
+                              file !== undefined,
+                              signal
+                          );
+                signal.throwIfAborted();
+                if (fileParts === undefined) {
+                    load.controller.abort();
+                    if (!options.isNewSource) {
+                        this._context.failSubtitleLoad(`Failed to retrieve ${name}.${extension}`);
+                    }
+                    return false;
+                }
+                tracks.push({ fileParts });
+            }
+            if (progressive) {
+                await this._startProgressiveSubtitles(data, tracks, load, options);
+            } else {
+                await this._syncSubtitles(tracks, signal, syncWithAsbplayerId);
+            }
+            return true;
+        } catch (error) {
+            if (signal.aborted) return false;
+            load.controller.abort();
+            const message = error instanceof Error ? error.message : String(error);
+            if (!options.isNewSource) this._context.failSubtitleLoad(message);
+            await this._reportError(`Data Sync failed: ${message}`);
+            return false;
+        } finally {
+            if ((!load.selection || signal.aborted) && this._subtitleLoad === load) this._subtitleLoad = undefined;
+        }
+    }
+
+    private async _startProgressiveSubtitles(
+        selected: ConfirmedVideoDataSubtitleTrack[],
+        serializedTracks: LoadableSubtitleTrack<SerializedSubtitleFile>[],
+        load: SubtitleLoad,
+        options: { isNewSource: boolean; syncWithAsbplayerId?: string }
+    ) {
+        const { signal } = load.controller;
+        const { syncWithAsbplayerId } = options;
+        const settings = await this._settings.getAll();
+        signal.throwIfAborted();
+        this._subtitleParsingSettings ??= settings;
+        const parsingSettings = this._subtitleParsingSettings;
+        const reader = new SubtitleReader({
+            regexFilter: parsingSettings.subtitleRegexFilter,
+            regexFilterTextReplacement: parsingSettings.subtitleRegexFilterTextReplacement,
+            subtitleHtml: parsingSettings.subtitleHtml,
+            convertNetflixRuby: parsingSettings.convertNetflixRuby,
+            pgsParserWorkerFactory,
+        });
+        const pending = selected.flatMap((selection, track) => {
+            if (!selection.progressive) return [];
+            if (typeof selection.url !== 'string') throw new Error('Invalid progressive subtitle URL');
+            return [
+                {
+                    track,
+                    loadId: uuid(),
+                    name: `${selection.name}.${selection.extension}`,
+                    url: selection.url,
+                    extension: selection.extension,
+                },
+            ];
+        });
+        const tracks = serializedTracks.map(({ fileParts }) => ({
+            fileParts: fileParts.map((file) => new File([base64ToBlob(file.base64, 'text/plain')], file.name)),
+        }));
+        load.selection = {
+            tracks: selected.map((track) => (track.file === undefined ? track : { ...track, url: undefined })), // Local file URLs are revoked after their first read, so restarts recreate them from the file.
+            syncWithAsbplayerId,
+        };
+        await this._context.loadProgressiveSubtitles(tracks, pending, signal, options);
+        signal.throwIfAborted();
+        // The picker closes while the selected responses continue loading in the background.
+        for (const { track, loadId, url, extension } of pending) {
+            void streamSubtitles(url, extension, reader, { track, loadId }, signal, (update) =>
+                this._context.updateSubtitleSource(update)
+            ).catch((error) => {
+                if (!signal.aborted) {
+                    asbError('subtitle/progressive', 'Progressive subtitle response failed', error);
+                }
+            });
+        }
+    }
+
+    /**
+     * Decodes and loads selected tracks, preserving group order and empty slots.
+     * Each group's fileParts belong to one track, not separate tracks.
+     */
+    private async _syncSubtitles(
+        serializedTracks: LoadableSubtitleTrack<SerializedSubtitleFile>[],
+        signal: AbortSignal,
+        syncWithAsbplayerId: string | undefined
+    ) {
+        const tracks = await Promise.all(
+            serializedTracks.map(async ({ fileParts }) => ({
+                fileParts: await Promise.all(
+                    fileParts.map(
+                        async (serializedSourceFile) =>
+                            new File(
+                                [base64ToBlob(serializedSourceFile.base64, 'text/plain')],
+                                serializedSourceFile.name
+                            )
+                    )
+                ),
+            }))
+        );
+        const subtitleSourceFiles = tracks.flatMap((track) => track.fileParts);
+        const startedAt = performance.now();
+        const fileCount = subtitleSourceFiles.length;
+        const totalBytes = subtitleSourceFiles.reduce((sum, subtitleSourceFile) => sum + subtitleSourceFile.size, 0);
+        const trackFileDetails = tracks.map(({ fileParts }, track) => ({
+            track,
+            fileCount: fileParts.length,
+            fileNames: Array.from(new Set(fileParts.map((subtitleSourceFile) => subtitleSourceFile.name))),
+        }));
+        try {
+            signal.throwIfAborted();
+            await this._context.loadSubtitles(tracks, { signal, syncWithAsbplayerId });
             asbTrace('subtitle/sync', 'Loaded retrieved subtitle files', {
                 fileCount,
                 totalBytes,
-                flatten,
+                trackCount: tracks.length,
+                tracks: trackFileDetails,
                 durationMs: performance.now() - startedAt,
             });
         } catch (error) {
             asbError('subtitle/error', 'Failed to load retrieved subtitle files', {
                 fileCount,
                 totalBytes,
-                flatten,
+                trackCount: tracks.length,
+                tracks: trackFileDetails,
                 durationMs: performance.now() - startedAt,
                 errorName: error instanceof Error ? error.name : typeof error,
             });
@@ -746,12 +894,14 @@ export default class VideoDataSyncController {
         }
     }
 
-    private async _subtitlesForUrl(
+    /** Retrieves one selected track: one complete file or multiple fragments. */
+    private async _subtitleFilePartsForUrl(
         name: string,
         language: string | undefined,
         extension: string,
         url: string | string[],
-        localFile: boolean | undefined
+        isLocalSubtitleFile: boolean | undefined,
+        signal: AbortSignal
     ): Promise<SerializedSubtitleFile[] | undefined> {
         const startedAt = performance.now();
         if (url === '-') {
@@ -787,8 +937,12 @@ export default class VideoDataSyncController {
         }
 
         if (typeof url === 'string') {
-            const sourceKind = localFile ? 'local-object-url' : url.startsWith('data:') ? 'inline-data' : 'remote';
-            const response = await fetch(url)
+            const sourceKind = isLocalSubtitleFile
+                ? 'local-object-url'
+                : url.startsWith('data:')
+                  ? 'inline-data'
+                  : 'remote';
+            const response = await fetch(url, { signal })
                 .catch(async (error) => {
                     asbTrace('subtitle/error', 'Subtitle retrieval request failed', {
                         extension,
@@ -796,11 +950,11 @@ export default class VideoDataSyncController {
                         durationMs: performance.now() - startedAt,
                         errorName: error instanceof Error ? error.name : typeof error,
                     });
-                    await this._reportError(error.message);
+                    if (!signal.aborted) await this._reportError(error.message);
                     return undefined;
                 })
                 .finally(() => {
-                    if (localFile) {
+                    if (isLocalSubtitleFile) {
                         URL.revokeObjectURL(url);
                     }
                 });
@@ -831,10 +985,10 @@ export default class VideoDataSyncController {
 
         const firstUri = url[0];
         const partExtension = subtitleFileExtensionForUrl(firstUri, extension);
-        const fileName = `${name}.${partExtension}`;
+        const filePartName = `${name}.${partExtension}`;
         const partCount = url.length;
-        const promises = url.map((u) => fetch(u));
-        const tracks = [];
+        const promises = url.map((u) => fetch(u, { signal }));
+        const fileParts = [];
         const responseStatusCounts: Record<string, number> = {};
         let finishedPromises = 0;
         let responseBytes = 0;
@@ -852,13 +1006,13 @@ export default class VideoDataSyncController {
 
                 ++finishedPromises;
                 this._context.subtitleController.notification({
-                    text: `${fileName} (${Math.floor((finishedPromises / partCount) * 100)}%)`,
+                    text: `${filePartName} (${Math.floor((finishedPromises / partCount) * 100)}%)`,
                 });
 
                 const body = await response.arrayBuffer();
                 responseBytes += body.byteLength;
-                tracks.push({
-                    name: fileName,
+                fileParts.push({
+                    name: filePartName,
                     base64: bufferToBase64(body),
                 });
             }
@@ -882,7 +1036,7 @@ export default class VideoDataSyncController {
             responseBytes,
             durationMs: performance.now() - startedAt,
         });
-        return tracks;
+        return fileParts;
     }
 
     private async _reportError(error: string) {

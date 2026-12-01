@@ -1,6 +1,7 @@
 {
     "action": {
         "cancel": "Cancelar",
+        "confirm": "Confirm",
         "close": "Close",
         "copy": "Copiar",
         "delete": "Excluir",
@@ -36,7 +37,10 @@
         "userGuide": "Guia de usuario",
         "search": "Search",
         "reload": "Reload",
-        "findPlaceholder": "Search by text or /regex/"
+        "findPlaceholder": "Search by text or /regex/",
+        "approve": "Approve",
+        "deny": "Deny",
+        "remove": "Remove"
     },
     "about": {
         "title": "Sobre o asbplayer",
@@ -127,6 +131,7 @@
         "adjustOffsetToSubtitle": "Ajuste o atraso da legenda para que a legenda anterior/próxima esteja no timestamp atual",
         "adjustPlaybackRate": "Ajuste a taxa de reprodução em ±0.1",
         "ankiExport": "Minera a legenda atual e abre a caixa de diálogo do Anki",
+        "copyCurrentSubtitle": "Copy current subtitle",
         "copySubtitle": "Minera a legenda atual",
         "decreaseOffset": "Ajusta o atraso da legenda em -100ms",
         "decreasePlaybackRate": "Diminuir a taxa de reprodução",
@@ -227,8 +232,11 @@
         "subtitleFileNotOpen": "Arquivo de legenda {{fileName}} não está aberto.",
         "unknownExtension": "Não é possível determinar a extensão de {{fileName}}",
         "unsupportedExtension": "Extensão não suportada: {{extension}}",
+        "audioConversionFailed": "Failed to convert {{codec}} audio",
         "videoPlayerDragAndDropNotAllowed": "O player de vídeo não pode receber arquivos arrastados. Solte-os fora do quadro do vídeo.",
-        "restoreSessionFailed": "Não foi possível restaurar a última sessão. Os arquivos podem ter sido movidos ou excluídos."
+        "restoreSessionFailed": "Não foi possível restaurar a última sessão. Os arquivos podem ter sido movidos ou excluídos.",
+        "unsupportedFormat": "Unsupported format: {{format}}",
+        "embeddedSubtitlesLoadFailed": "Failed to load embedded subtitles"
     },
     "extension": {
         "settings": {
@@ -343,6 +351,9 @@
         "savedTimestamp": "Salvo: {{timestamp}}",
         "resumePlaybackPrompt": "Resume at {{time}}?",
         "resumePlaybackButton": "Resume",
+        "audioConversionStarted": "Converting {{codec}} audio due to browser compatibility, playback can begin while the conversion continues.",
+        "audioNotReadyForMining": "Audio is still being converting for this subtitle, please try mining again shortly.",
+        "videoLoadingDelayed": "The browser is still loading this video, playback will be available when loading finishes.",
         "updatedCard": "Atualizar card: {{result}}",
         "enabledRepeatPlayback": "Reprodução repetida: Ligado",
         "disabledRepeatPlayback": "Reprodução repetida: Desligado",
@@ -430,6 +441,7 @@
         "coloringStrategy": "Coloring strategy",
         "copyOnMine": "Copiar legenda minerada para a área de transferência",
         "alwaysUseSubtitleForSentence": "Always use subtitle text for sentence field",
+        "updateLastCardSentenceForSameSubtitle": "When updating last card, also update sentence for cards that have the same subtitle text",
         "updateLastCardForSameSubtitle": "When updating last card, also update image/audio for cards that have the same subtitle text",
         "corsHelperText": "Certifique-se de que {{origin}} esteja na webCorsOriginList em suas configurações do AnkiConnect, como neste <0>vídeo</0>.",
         "customCssField": "CSS: {{styleKey}}",
@@ -851,5 +863,13 @@
         "notification": "Recipe: {{name}}",
         "settingLocked": "{{setting}} can't be changed while a Recipe is active",
         "confirmDelete": "Delete \"{{name}}\"?"
+    },
+    "externalConnections": {
+        "title": "External extensions",
+        "empty": "No external extensions to display.",
+        "help": "Learn about external extensions <docs>here</docs>.",
+        "incomingRequest": "An external extension is requesting to connect to asbplayer.",
+        "warning": "Once approved, extension <0>{{id}}</0> will be able to control asbplayer. Only approve if you recognize it.",
+        "extensionDetailsHelper": "Extension details can be viewed at <0>{{address}}</0>."
     }
 }

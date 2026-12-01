@@ -1,5 +1,5 @@
 import { OffscreenDomCache } from '@project/common';
-import { ASB_TOKEN_CONTAINER_CLASS } from '@project/common/annotations/dom-annotations';
+import { ASB_OVERLAY_DOCUMENT_FOCUSED_CLASS } from '@project/common/annotations/dom-annotations';
 import type { SubtitlesWidthUnit } from '@project/common/settings';
 
 export enum OffsetAnchor {
@@ -74,6 +74,7 @@ export class CachingElementOverlay implements ElementOverlay {
     private onMouseOut: (event: MouseEvent) => void;
     private applyContainerStylesOverride?: (container: HTMLElement) => void;
     private readonly onContainerStyles?: (container: HTMLElement) => void;
+    private documentFocusChangeListener?: () => void;
 
     nonFullscreenContainerClassName: string;
     nonFullscreenContentClassName: string;
@@ -112,10 +113,6 @@ export class CachingElementOverlay implements ElementOverlay {
         this.onMouseOut = onMouseOut;
         this.applyContainerStylesOverride = applyContainerStylesOverride;
         this.onContainerStyles = onContainerStyles;
-
-        // Necessary for token highlighting on hover
-        document.body.classList.add(ASB_TOKEN_CONTAINER_CLASS);
-        document.body.tabIndex = -1;
     }
 
     *displayingElements() {
@@ -156,16 +153,16 @@ export class CachingElementOverlay implements ElementOverlay {
         this.domCache.add(key, html);
     }
 
+    cachedHtmlElement(key: string): HTMLElement | undefined {
+        return this.domCache.has(key) ? this.domCache.get(key) : undefined;
+    }
+
     hasCachedHtml(key: string) {
         return this.domCache.has(key);
     }
 
     removeCachedHtml(key: string) {
         this.domCache.delete(key);
-    }
-
-    cachedHtmlKeys() {
-        return this.domCache.keys();
     }
 
     setHtml(htmls: KeyedHtml[]) {
@@ -187,7 +184,6 @@ export class CachingElementOverlay implements ElementOverlay {
 
         const container = this._nonFullscreenContainerElement();
         this._setChildren(container, contentElements);
-        this._applyResponsiveContentStyles(container, this.targetElement.getBoundingClientRect().width);
     }
 
     private _displayFullscreenContentElementsWithHtml(htmls: KeyedHtml[]) {
@@ -212,7 +208,6 @@ export class CachingElementOverlay implements ElementOverlay {
 
         const container = this._fullscreenContainerElement();
         this._setChildren(container, contentElements);
-        this._applyResponsiveContentStyles(container, this.targetElement.getBoundingClientRect().width);
     }
 
     private _nonFullscreenContainerElement() {
@@ -384,12 +379,13 @@ export class CachingElementOverlay implements ElementOverlay {
     }
 
     private _setChildren(containerElement: HTMLElement, contentElements: HTMLElement[]) {
-        while (containerElement.firstChild) {
-            this.domCache.return(containerElement.lastChild! as HTMLElement);
+        const next = new Set(contentElements);
+        for (const child of [...containerElement.children]) {
+            if (!next.has(child as HTMLElement)) this.domCache.return(child as HTMLElement);
         }
-
-        for (const contentElement of contentElements) {
-            containerElement.appendChild(contentElement);
+        for (const [index, element] of contentElements.entries()) {
+            const current = containerElement.children[index];
+            if (current !== element) containerElement.insertBefore(element, current ?? null);
         }
     }
 
@@ -434,6 +430,12 @@ export class CachingElementOverlay implements ElementOverlay {
     }
 
     hide() {
+        if (this.documentFocusChangeListener) {
+            window.removeEventListener('focus', this.documentFocusChangeListener, true);
+            window.removeEventListener('blur', this.documentFocusChangeListener, true);
+            this.documentFocusChangeListener = undefined;
+        }
+
         if (this.nonFullscreenElementFullscreenChangeListener) {
             document.removeEventListener('fullscreenchange', this.nonFullscreenElementFullscreenChangeListener);
         }
@@ -483,6 +485,7 @@ export class CachingElementOverlay implements ElementOverlay {
     }
 
     private _applyContainerStyles(container: HTMLElement, { fullscreen }: ApplyContainerStylesOptions) {
+        this._trackDocumentFocus(container);
         this.onContainerStyles?.(container);
         if (this.applyContainerStylesOverride !== undefined) {
             this.applyContainerStylesOverride?.(container);
@@ -532,7 +535,7 @@ export class CachingElementOverlay implements ElementOverlay {
         }
 
         container.style.left = left + 'px';
-        this._applyResponsiveContentStyles(container, rect.width);
+        container.style.setProperty('--asb-video-width', `${rect.width}px`);
 
         if (this.contentWidth === -1) {
             container.style.maxWidth = rect.width + 'px';
@@ -547,11 +550,19 @@ export class CachingElementOverlay implements ElementOverlay {
         container.style.bottom = '';
     }
 
-    private _applyResponsiveContentStyles(container: HTMLElement, videoWidth: number) {
-        for (const element of container.querySelectorAll<HTMLElement>('[data-asb-video-width-ratio]')) {
-            const ratio = Number(element.dataset.asbVideoWidthRatio);
-            if (Number.isFinite(ratio)) element.style.width = `${videoWidth * ratio}px`;
-        }
+    private _trackDocumentFocus(container: HTMLElement) {
+        // The page can have focus even when body does not match :focus-within.
+        // Track document focus on our overlays without changing body attributes.
+        container.classList.toggle(ASB_OVERLAY_DOCUMENT_FOCUSED_CLASS, document.hasFocus());
+        if (this.documentFocusChangeListener) return;
+
+        this.documentFocusChangeListener = () => {
+            const focused = document.hasFocus();
+            this.nonFullscreenContainerElement?.classList.toggle(ASB_OVERLAY_DOCUMENT_FOCUSED_CLASS, focused);
+            this.fullscreenContainerElement?.classList.toggle(ASB_OVERLAY_DOCUMENT_FOCUSED_CLASS, focused);
+        };
+        window.addEventListener('focus', this.documentFocusChangeListener, true);
+        window.addEventListener('blur', this.documentFocusChangeListener, true);
     }
 
     private _clickable(rootNode: Document | ShadowRoot, container: HTMLElement, element: HTMLElement): boolean {

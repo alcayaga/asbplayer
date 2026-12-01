@@ -1,12 +1,6 @@
+import { genericSubtitleDisplayLabel } from '@project/common/util/subtitle-language';
 import type { VideoData, VideoDataSubtitleTrack, VideoDataSubtitleTrackDef } from '@project/common';
-import {
-    canonicalLanguageTag,
-    extractExtension,
-    getLocale,
-    languageDisplayName,
-    normalizeSubtitleExtension,
-    trackFromDef,
-} from '@project/extension/src/pages/util';
+import { extractExtension, normalizeSubtitleExtension, trackFromDef } from '@project/extension/src/pages/util';
 
 export interface VideoDataProvider {
     videoData(video: HTMLVideoElement, reset?: boolean): Promise<VideoData>;
@@ -36,8 +30,6 @@ const subtitleContainerHint =
 const subtitleSourceHint =
     /"(?:baseurl|file|src|source|url)"\s*:\s*"[^"]*(?:caption|subtit|texttrack|timedtext|transcript|\.ass(?:[?#]|$)|\.dfxp(?:[?#]|$)|\.srt(?:[?#]|$)|\.ssa(?:[?#]|$)|\.ttml(?:[?#]|$)|\.vtt(?:[?#]|$))/i;
 const subtitleKindHint = /"kind"\s*:\s*"(?:captions?|subtitles?)"/i;
-const regexSpecialCharacters = /[.*+?^${}()|[\]\\]/g;
-const nonLanguageSubtitleLabels = new Set(['SDH', 'HI', 'OC', 'VI', 'ALT', 'FAN']);
 
 export const subtitleExtensionsByContentType: Readonly<Record<string, string>> = {
     'application/dfxp+xml': 'dfxp',
@@ -60,86 +52,6 @@ export const subtitleExtensionsByContentType: Readonly<Record<string, string>> =
     'text/x-srt': 'srt',
     'text/x-ssa': 'ass',
 };
-
-/** Matches a localized language name inside a subtitle label so it can be detected or replaced literally. */
-function caseInsensitivePattern(value: string) {
-    return new RegExp(value.replace(regexSpecialCharacters, '\\$&'), 'iu');
-}
-
-function isNonLanguageSubtitleLabel(label: string) {
-    return nonLanguageSubtitleLabels.has(label.toUpperCase());
-}
-
-function combineLanguageDisplayAndLabel(languageDisplay: string, label: string, languageInLabel?: RegExp) {
-    const detail = languageInLabel ? label.replace(languageInLabel, '').trim() : label;
-    return detail ? `${languageDisplay} · ${detail}` : languageDisplay;
-}
-
-function localizedLanguagePatterns(locale: Intl.Locale): readonly RegExp[] {
-    const displayLocales = new Map<string, Intl.Locale>();
-    for (const displayLanguage of [locale.baseName, 'en', ...navigator.languages]) {
-        const displayLocale = getLocale(displayLanguage);
-        if (displayLocale) displayLocales.set(displayLocale.baseName, displayLocale);
-    }
-
-    const languageTags = new Set([locale.baseName, locale.language]);
-    const names = new Set<string>();
-
-    for (const displayLocale of displayLocales.values()) {
-        for (const languageTag of languageTags) {
-            names.add(languageDisplayName(languageTag, displayLocale));
-        }
-    }
-
-    return [...names].sort((a, b) => b.length - a.length).map(caseInsensitivePattern);
-}
-
-/**
- * Generates a display label for a subtitle track by combining the language display name and the parsed label.
- * See the test cases for examples of how labels are combined with language display names.
- */
-export function genericSubtitleDisplayLabel(
-    parsedLabel: string | undefined,
-    language: string | undefined,
-    fallback: string
-): string {
-    const label = parsedLabel?.trim();
-    const normalizedLanguage = language?.trim();
-
-    const locale = normalizedLanguage ? getLocale(normalizedLanguage) : undefined;
-    const languageDisplay = normalizedLanguage ? languageDisplayName(normalizedLanguage, locale) : undefined;
-    const languageResolved = languageDisplay !== undefined && languageDisplay !== normalizedLanguage;
-
-    if (label && normalizedLanguage) {
-        if (!languageResolved) return `${label} · ${normalizedLanguage}`;
-
-        const labelLocale = isNonLanguageSubtitleLabel(label) ? undefined : getLocale(label);
-        const canonicalLabel = labelLocale ? canonicalLanguageTag(labelLocale) : undefined;
-        if (
-            locale &&
-            canonicalLabel &&
-            (canonicalLabel === canonicalLanguageTag(locale) || canonicalLabel === locale.language)
-        ) {
-            return languageDisplay;
-        }
-
-        if (locale) {
-            const languageInLabel = localizedLanguagePatterns(locale).find((pattern) => pattern.test(label));
-            if (languageInLabel) return combineLanguageDisplayAndLabel(languageDisplay, label, languageInLabel);
-        }
-
-        return combineLanguageDisplayAndLabel(languageDisplay, label);
-    }
-
-    if (label) {
-        if (isNonLanguageSubtitleLabel(label)) return label;
-        const labelDisplay = languageDisplayName(label);
-        return labelDisplay !== label ? labelDisplay : label;
-    }
-    if (languageResolved) return languageDisplay;
-    if (normalizedLanguage) return `${fallback} · ${normalizedLanguage}`;
-    return fallback;
-}
 
 export function normalizedContentType(contentType: unknown) {
     return typeof contentType === 'string' ? contentType.split(';', 1)[0].trim().toLowerCase() : undefined;
@@ -206,24 +118,63 @@ function metadataString(value: JsonRecord, keys: readonly string[]) {
     return;
 }
 
-function subtitleContentType(value: JsonRecord) {
-    const contentType = normalizedContentType(metadataString(value, ['mimetype', 'contenttype', 'type']));
-    return subtitleExtensionsByContentType[contentType ?? ''] === undefined ? undefined : contentType;
+function metadataContentType(value: JsonRecord) {
+    const declared = normalizedContentType(metadataString(value, ['mimetype', 'contenttype', 'type']));
+    if (declared?.includes('/')) return declared;
+
+    // Schema.org's encodingFormat supplements existing MIME fields; it doesn't override them.
+    const encodingFormat = normalizedContentType(metadataString(value, ['encodingformat']));
+    return subtitleExtensionsByContentType[encodingFormat ?? ''] !== undefined ? encodingFormat : declared;
 }
 
+function metadataTrackKind(value: JsonRecord) {
+    const kind = metadataString(value, ['kind'])?.toLowerCase();
+    const type = metadataString(value, ['type'])?.toLowerCase();
+    return kind ?? (type === 'subtitles' || type === 'captions' ? type : undefined);
+}
+
+const languageKeys = ['srclang', 'language', 'languagecodename', 'lang', 'locale', 'inlanguage'] as const;
+// Some players put a display name such as "English (Full Subtitles)" in the language field.
+const descriptiveLanguage = /[\s()[\]]/;
+
 function metadataLanguage(value: JsonRecord) {
-    return metadataString(value, ['srclang', 'language', 'languagecodename', 'lang', 'locale'])?.toLowerCase();
+    const language = metadataString(value, languageKeys) ?? nestedLanguageCode(value);
+    return language === undefined || descriptiveLanguage.test(language) ? undefined : language.toLowerCase();
+}
+
+// APIs often describe the language as an object, e.g. `language: { name: 'English', bcp47: 'en' }`.
+function nestedLanguageCode(value: JsonRecord) {
+    for (const [key, candidate] of Object.entries(value)) {
+        if (!languageKeys.includes(normalizedMetadataKey(key) as (typeof languageKeys)[number])) continue;
+        if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+        return metadataString(candidate as JsonRecord, ['bcp47', 'code', 'languagecode', 'srclang', 'tag', 'locale']);
+    }
+    return;
 }
 
 function metadataLabel(value: JsonRecord) {
-    return metadataString(value, ['label', 'name', 'display', 'filename']);
+    const label = metadataString(value, ['label', 'name', 'display', 'filename']);
+    if (label !== undefined) return label;
+    const language = metadataString(value, languageKeys);
+    return language !== undefined && descriptiveLanguage.test(language) ? language : undefined;
 }
 
 function metadataSource(value: JsonRecord, subtitleContext: boolean, declaredKind?: string) {
     const source = metadataString(value, ['src', 'file', 'url', 'source', 'text']);
     if (source !== undefined) return source;
     if (subtitleContext || declaredKind === 'subtitles' || declaredKind === 'captions') {
-        return metadataString(value, ['baseurl']);
+        return metadataString(value, ['baseurl', 'contenturl']) ?? formatSpecificSource(value);
+    }
+    return;
+}
+
+// e.g. `vttSrc` or `srtUrl`; only consulted for entries already known to describe subtitles.
+function formatSpecificSource(value: JsonRecord) {
+    for (const [key, candidate] of Object.entries(value)) {
+        if (/^(?:vtt|srt|ass|ssa|ttml|dfxp)(?:src|url)$/.test(normalizedMetadataKey(key))) {
+            const source = nonEmptyString(candidate);
+            if (source !== undefined) return source;
+        }
     }
     return;
 }
@@ -239,13 +190,10 @@ function subtitleReferenceUrl(key: string, value: string, baseUrl: string) {
 function trackDefinitionFromMetadata(
     value: JsonRecord,
     baseUrl: string,
+    declaredKind: string | undefined,
+    declaredContentType: string | undefined,
     { strict, subtitleContext, inheritedContentType, inheritedLanguage }: TrackDefinitionOptions
 ): VideoDataSubtitleTrackDef | undefined {
-    const kind = metadataString(value, ['kind'])?.toLowerCase();
-    const semanticType = metadataString(value, ['type'])?.toLowerCase();
-    const declaredKind =
-        kind ?? (semanticType === 'subtitles' || semanticType === 'captions' ? semanticType : undefined);
-    const declaredContentType = normalizedContentType(metadataString(value, ['mimetype', 'contenttype', 'type']));
     const declaredContentTypeExtension = subtitleExtensionsByContentType[declaredContentType ?? ''];
     const contentTypeExtension =
         declaredContentTypeExtension ?? subtitleExtensionsByContentType[inheritedContentType ?? ''];
@@ -337,21 +285,29 @@ export function tracksFromJson(value: unknown, baseUrl: string, options: JsonDis
 
         try {
             const record = current.value as JsonRecord;
-            const inheritedContentType = subtitleContentType(record) ?? current.inheritedContentType;
+            const kind = metadataTrackKind(record);
+            const nonSubtitleKind = kind !== undefined && kind !== 'subtitles' && kind !== 'captions';
+            const declaredContentType = metadataContentType(record);
+            const inheritedContentType =
+                subtitleExtensionsByContentType[declaredContentType ?? ''] === undefined
+                    ? current.inheritedContentType
+                    : declaredContentType;
             const inheritedLanguage = metadataLanguage(record) ?? current.inheritedLanguage;
             const manifestUrl = manifestUrlFromJson(record, baseUrl);
             if (manifestUrl !== undefined) manifestUrls.add(manifestUrl);
 
-            const definition = trackDefinitionFromMetadata(record, baseUrl, {
+            // A rejected chapter/thumbnail record must not reappear through contextual URL inference.
+            if (current.subtitleContext && nonSubtitleKind) continue;
+
+            const definition = trackDefinitionFromMetadata(record, baseUrl, kind, declaredContentType, {
                 strict: !contextual,
                 subtitleContext: current.subtitleContext,
                 inheritedContentType,
                 inheritedLanguage,
             });
-            if (definition !== undefined) tracks.push(trackFromDef(definition));
-            else if (contextual && current.subtitleContext) {
-                const kind = metadataString(record, ['kind'])?.toLowerCase();
-                const declaredType = normalizedContentType(metadataString(record, ['mimetype', 'contenttype', 'type']));
+            if (definition !== undefined) {
+                tracks.push(trackFromDef(definition));
+            } else if (contextual && current.subtitleContext) {
                 const hasExplicitSubtitleMetadata = Object.keys(record).some((key) => {
                     const normalizedKey = normalizedMetadataKey(key);
                     return (
@@ -374,10 +330,9 @@ export function tracksFromJson(value: unknown, baseUrl: string, options: JsonDis
                         kind === 'captions' ||
                         formatExtension !== undefined ||
                         (url !== undefined && (language !== undefined || label !== undefined))) &&
-                    (kind === undefined || kind === 'subtitles' || kind === 'captions') &&
-                    (declaredType === undefined ||
-                        !declaredType.includes('/') ||
-                        subtitleExtensionsByContentType[declaredType] !== undefined) &&
+                    (declaredContentType === undefined ||
+                        !declaredContentType.includes('/') ||
+                        subtitleExtensionsByContentType[declaredContentType] !== undefined) &&
                     url !== undefined &&
                     extractExtension(url, '') === '' &&
                     !extensionlessTracks.some((track) => track.url === url)
@@ -402,12 +357,13 @@ export function tracksFromJson(value: unknown, baseUrl: string, options: JsonDis
                         inheritedContentType,
                         inheritedLanguage,
                     });
-                } else if (contextual && typeof child === 'string') {
+                } else if (contextual && !nonSubtitleKind && typeof child === 'string') {
                     const referenceUrl = subtitleReferenceUrl(key, child, baseUrl);
                     const referenceExtension =
                         referenceUrl === undefined ? undefined : subtitleExtensionForUrl(referenceUrl);
-                    if (referenceUrl !== undefined && referenceExtension === undefined) metadataUrls.add(referenceUrl);
-                    else if (referenceUrl !== undefined && referenceExtension !== undefined) {
+                    if (referenceUrl !== undefined && referenceExtension === undefined) {
+                        metadataUrls.add(referenceUrl);
+                    } else if (referenceUrl !== undefined && referenceExtension !== undefined) {
                         tracks.push(
                             trackFromDef({
                                 label: genericSubtitleDisplayLabel(
@@ -507,11 +463,17 @@ function trackResourceKey(track: VideoDataSubtitleTrack) {
     return Array.isArray(track.url) ? track.url.join('|') : track.url;
 }
 
-export function deduplicateTracks(tracks: readonly VideoDataSubtitleTrack[]) {
+export function deduplicateTracks(
+    tracks: readonly VideoDataSubtitleTrack[],
+    mergeDuplicate?: (preferred: VideoDataSubtitleTrack, duplicate: VideoDataSubtitleTrack) => VideoDataSubtitleTrack
+) {
     const byResource = new Map<string, VideoDataSubtitleTrack>();
     for (const track of tracks) {
         const key = trackResourceKey(track);
-        if (key !== undefined && !byResource.has(key)) byResource.set(key, track);
+        if (key === undefined) continue;
+        const preferred = byResource.get(key);
+        if (preferred === undefined) byResource.set(key, track);
+        else if (mergeDuplicate !== undefined) byResource.set(key, mergeDuplicate(preferred, track));
     }
     return Array.from(byResource.values());
 }

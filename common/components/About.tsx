@@ -13,9 +13,10 @@ import MuiTableCell from '@mui/material/TableCell';
 import TableContainer from '@mui/material/TableContainer';
 import Typography from '@mui/material/Typography';
 import { useTheme, withStyles } from '@mui/styles';
-import type { Theme } from '@mui/material';
+import type { Theme } from '@mui/material/styles';
 import { useTranslation } from 'react-i18next';
 import SettingsSection from '@project/common/components/SettingsSection';
+import { releaseUrl as ffmpegReleaseUrl } from '@project/ffmpeg/artifact-lock.json';
 
 const licenseText = String.raw`asbplayer
 Copyright (c) 2020-present asbplayer authors
@@ -716,7 +717,7 @@ SOFTWARE.`;
 interface Props {
     appVersionRepoPath?: string;
     extensionVersion?: string;
-    insideExtension?: boolean;
+    insideApp?: boolean;
 }
 
 const Link = ({ children, ...props }: { children: React.ReactNode } & LinkProps) => {
@@ -747,6 +748,7 @@ type Dependency = {
     licenseLink: string;
     purpose: string;
     extension?: boolean;
+    app?: boolean;
 };
 
 const dependencies: Dependency[] = [
@@ -765,6 +767,13 @@ const dependencies: Dependency[] = [
         purpose: 'UI',
     },
     {
+        name: 'Emotion',
+        projectLink: 'https://github.com/emotion-js/emotion',
+        license: 'MIT',
+        licenseLink: 'https://github.com/emotion-js/emotion/blob/main/LICENSE',
+        purpose: 'UI',
+    },
+    {
         name: 'react-color',
         projectLink: 'https://github.com/uiwjs/react-color',
         license: 'MIT',
@@ -779,11 +788,32 @@ const dependencies: Dependency[] = [
         purpose: 'UI',
     },
     {
+        name: 'react-device-detect',
+        projectLink: 'https://github.com/duskload/react-device-detect',
+        license: 'MIT',
+        licenseLink: 'https://github.com/duskload/react-device-detect/blob/master/LICENSE',
+        purpose: 'Device detection',
+    },
+    {
         name: 'Dexie.js',
         projectLink: 'https://dexie.org',
         license: 'Apache 2.0',
         licenseLink: 'https://github.com/dexie/Dexie.js/blob/master/LICENSE',
         purpose: 'Persistence',
+    },
+    {
+        name: 'fflate',
+        projectLink: 'https://github.com/101arrowz/fflate',
+        license: 'MIT',
+        licenseLink: 'https://github.com/101arrowz/fflate/blob/master/LICENSE',
+        purpose: 'Compression',
+    },
+    {
+        name: 'zod',
+        projectLink: 'https://github.com/colinhacks/zod',
+        license: 'MIT',
+        licenseLink: 'https://github.com/colinhacks/zod/blob/main/LICENSE',
+        purpose: 'Validation',
     },
     {
         name: 'flatten-interval-tree',
@@ -850,11 +880,33 @@ const dependencies: Dependency[] = [
         purpose: 'Localization',
     },
     {
+        name: 'react-i18next',
+        projectLink: 'https://github.com/i18next/react-i18next',
+        license: 'MIT',
+        licenseLink: 'https://github.com/i18next/react-i18next/blob/master/LICENSE',
+        purpose: 'Localization',
+    },
+    {
+        name: 'i18next-resources-to-backend',
+        projectLink: 'https://github.com/i18next/i18next-resources-to-backend',
+        license: 'MIT',
+        licenseLink: 'https://github.com/i18next/i18next-resources-to-backend/blob/main/licence',
+        purpose: 'Localization',
+    },
+    {
         name: 'lamejs',
         projectLink: 'https://lame.sourceforge.io',
         license: 'LGPL',
         licenseLink: 'https://github.com/zhuker/lamejs/blob/master/LICENSE',
         purpose: 'MP3 encoding',
+    },
+    {
+        name: `FFmpeg`,
+        projectLink: 'https://ffmpeg.org',
+        license: 'LGPLv3',
+        licenseLink: ffmpegReleaseUrl,
+        purpose: 'Media processing',
+        app: true,
     },
     {
         name: 'sanitize-filename',
@@ -909,17 +961,18 @@ const dependencies: Dependency[] = [
     },
 ];
 
-const dependencyPurposeCounts: { [key: string]: number } = {};
-
-for (const dep of dependencies) {
-    const count = dependencyPurposeCounts[dep.purpose] ?? 0;
-    dependencyPurposeCounts[dep.purpose] = count + 1;
-}
-
-const About = ({ appVersionRepoPath, extensionVersion }: Props) => {
+const About = ({ appVersionRepoPath, extensionVersion, insideApp }: Props) => {
     const theme = useTheme<Theme>();
     const { t } = useTranslation();
     const renderedPurpose: { [key: string]: boolean } = {};
+    const visibleDependencies = dependencies.filter(
+        (dependency) =>
+            (!dependency.extension || extensionVersion !== undefined) && (!dependency.app || insideApp === true)
+    );
+    const dependencyPurposeCounts = visibleDependencies.reduce<Record<string, number>>((counts, dependency) => {
+        counts[dependency.purpose] = (counts[dependency.purpose] ?? 0) + 1;
+        return counts;
+    }, {});
     return (
         <Box p={1} style={{ width: '100%' }}>
             <Box style={{ width: '100%', textAlign: 'center' }}>
@@ -975,48 +1028,43 @@ const About = ({ appVersionRepoPath, extensionVersion }: Props) => {
                         </TableRow>
                     </TableHead>
                     <TableBody>
-                        {dependencies
-                            .filter((d) => !d.extension || extensionVersion !== undefined)
-                            .map((d, index) => {
-                                let alreadyRenderedPurpose: boolean;
+                        {visibleDependencies.map((d, index) => {
+                            let alreadyRenderedPurpose: boolean;
+                            if (renderedPurpose[d.purpose] === undefined) {
+                                alreadyRenderedPurpose = false;
+                            } else {
+                                alreadyRenderedPurpose = true;
+                            }
+                            renderedPurpose[d.purpose] = true;
 
-                                if (renderedPurpose[d.purpose] === undefined) {
-                                    alreadyRenderedPurpose = false;
-                                } else {
-                                    alreadyRenderedPurpose = true;
-                                }
+                            let CellComponent = TableCell;
+                            const nextPurpose = visibleDependencies[index + 1]?.purpose;
+                            if (nextPurpose !== undefined && d.purpose !== nextPurpose) {
+                                CellComponent = BorderedTableCell;
+                            }
+                            const isLastPurposeCell =
+                                d.purpose === visibleDependencies[visibleDependencies.length - 1].purpose;
 
-                                renderedPurpose[d.purpose] = true;
-
-                                let CellComponent = TableCell;
-                                const nextPurpose = dependencies[index + 1]?.purpose;
-
-                                if (nextPurpose !== undefined && d.purpose !== nextPurpose) {
-                                    CellComponent = BorderedTableCell;
-                                }
-
-                                const isLastPurposeCell = d.purpose === dependencies[dependencies.length - 1].purpose;
-
-                                return (
-                                    <TableRow key={d.name}>
-                                        <CellComponent>
-                                            {d.projectLink && <Link href={d.projectLink}>{d.name}</Link>}
-                                            {!d.projectLink && d.name}
-                                        </CellComponent>
-                                        <CellComponent>
-                                            <Link href={d.licenseLink}>{d.license}</Link>
-                                        </CellComponent>
-                                        {!alreadyRenderedPurpose && (
-                                            <BorderedTableCell
-                                                style={!isLastPurposeCell ? {} : { borderBottom: 0 }}
-                                                rowSpan={dependencyPurposeCounts[d.purpose]}
-                                            >
-                                                {d.purpose}
-                                            </BorderedTableCell>
-                                        )}
-                                    </TableRow>
-                                );
-                            })}
+                            return (
+                                <TableRow key={d.name}>
+                                    <CellComponent>
+                                        {d.projectLink && <Link href={d.projectLink}>{d.name}</Link>}
+                                        {!d.projectLink && d.name}
+                                    </CellComponent>
+                                    <CellComponent>
+                                        <Link href={d.licenseLink}>{d.license}</Link>
+                                    </CellComponent>
+                                    {!alreadyRenderedPurpose && (
+                                        <BorderedTableCell
+                                            style={!isLastPurposeCell ? {} : { borderBottom: 0 }}
+                                            rowSpan={dependencyPurposeCounts[d.purpose]}
+                                        >
+                                            {d.purpose}
+                                        </BorderedTableCell>
+                                    )}
+                                </TableRow>
+                            );
+                        })}
                     </TableBody>
                 </Table>
             </TableContainer>

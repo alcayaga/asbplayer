@@ -5,10 +5,16 @@
  */
 
 import type { FileWithId } from '@project/common/file-selector';
+import type { MediaSourceFile } from '@project/common/app/services/media-sources';
 import type {
     FileSessionRecord,
     FileSystemFileHandleWithId,
 } from '@project/common/file-system-access/file-system-access-repository';
+import { embeddedSubtitleId, subtitleSourceMatches } from '@project/common/embedded-subtitles/subtitle-source';
+import type { EmbeddedSubtitleDescriptor } from '@project/common/embedded-subtitles/subtitle-source';
+import { emptySubtitleSlotId } from '@project/common/util';
+import { asbError } from '@project/common/util/log';
+import { subtitleOutputFormats } from '@project/ffmpeg/protocol';
 import { v4 as uuidv4 } from 'uuid';
 
 export function supportsFileSystemAccess(): boolean {
@@ -74,18 +80,88 @@ export function canRestoreSession(record: FileSessionRecord | undefined): boolea
     );
 }
 
-/** Reconstruct playback slots after resolving the session's local handles. */
-export function restoreSessionFiles(record: FileSessionRecord, resolvedFiles: FileWithId[]): FileWithId[] {
-    const files = [...resolvedFiles, ...(record.cachedSubtitleFiles ?? [])];
-    if (record.subtitleTrackIds === undefined) return files;
-
-    const filesById = new Map(files.map((file) => [file.id, file]));
-    const subtitleFiles = record.subtitleTrackIds.map((id) => {
-        const file = filesById.get(id);
-        return id !== '-' && file !== undefined ? file : { id: '-', file: new File([], '.srt') };
-    });
-
-    return [...resolvedFiles.filter(({ id }) => id === record.videoHandle?.id), ...subtitleFiles];
+/** Prepare missing embedded sources before reconstructing slots. The player extracts them later. */
+export async function restoreSessionFiles(
+    record: FileSessionRecord,
+    resolvedFiles: FileWithId[],
+    prepare: (source: FileWithId, descriptors: EmbeddedSubtitleDescriptor[]) => Promise<Map<string, FileWithId>>,
+    signal: AbortSignal
+): Promise<{ files: MediaSourceFile[]; missingEmbeddedSubtitles: EmbeddedSubtitleDescriptor[] }> {
+    const video = resolvedFiles.find((file) => file.id === record.videoHandle?.id);
+    const filesById = new Map(resolvedFiles.map((file) => [file.id, file]));
+    // Files read from disk may have changed since the session was cached.
+    for (const file of record.cachedSubtitleFiles ?? []) {
+        if (!filesById.has(file.id)) filesById.set(file.id, file);
+    }
+    const selectedIds = record.subtitleTrackIds ? new Set(record.subtitleTrackIds.flat()) : undefined;
+    const pendingById = new Map<string, EmbeddedSubtitleDescriptor>();
+    for (const [id, descriptor] of Object.entries(record.embeddedSubtitles ?? {})) {
+        const cached = filesById.get(id);
+        if (!subtitleOutputFormats.has(descriptor.format)) {
+            filesById.delete(id);
+            continue;
+        }
+        if (!video) {
+            if (!record.videoHandle && cached) {
+                filesById.set(id, { ...cached, embedded: undefined });
+            } else {
+                filesById.delete(id);
+            }
+            continue;
+        }
+        if (!subtitleSourceMatches(video, descriptor)) {
+            filesById.delete(id);
+            continue;
+        }
+        if (cached) {
+            filesById.set(id, { ...cached, embedded: descriptor });
+        } else {
+            filesById.delete(id);
+            if (!selectedIds || selectedIds.has(id)) pendingById.set(id, descriptor);
+        }
+    }
+    const missing = [...pendingById.values()];
+    if (video && missing.length) {
+        try {
+            for (const [id, file] of await prepare(video, missing)) filesById.set(id, file);
+        } catch (error) {
+            if (!signal.aborted && (error as { name?: unknown } | null)?.name !== 'AbortError') {
+                asbError(
+                    'app/session',
+                    'Failed to prepare embedded subtitles; preserving available session files:',
+                    error
+                );
+            }
+        }
+    }
+    const preparedMissing = missing.filter((descriptor) =>
+        filesById.has(embeddedSubtitleId(descriptor.videoId, descriptor.trackIndex))
+    );
+    if (!record.subtitleTrackIds) {
+        // Sessions without a saved arrangement treat each subtitle file as its own track.
+        let track = 0;
+        return {
+            files: [...filesById.values()].map((source) =>
+                source.id === record.videoHandle?.id ? source : { ...source, track: track++ }
+            ),
+            missingEmbeddedSubtitles: preparedMissing,
+        };
+    }
+    return {
+        files: [
+            ...(video ? [video] : []),
+            ...record.subtitleTrackIds.flatMap((ids, track) =>
+                (ids.length ? ids : [emptySubtitleSlotId]).map((id) => ({
+                    ...((id === emptySubtitleSlotId ? undefined : filesById.get(id)) ?? {
+                        id: emptySubtitleSlotId,
+                        file: new File([''], '.srt'),
+                    }),
+                    track,
+                }))
+            ),
+        ],
+        missingEmbeddedSubtitles: preparedMissing,
+    };
 }
 
 export async function showFilePicker(extensions: {

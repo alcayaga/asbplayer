@@ -1,3 +1,4 @@
+import type { SubtitleReference } from '@project/common/subtitle-reader/subtitle-stream';
 import type {
     AsbPlayerCommand,
     AsbPlayerToVideoCommandV2,
@@ -30,7 +31,7 @@ import type {
     RequestSubtitlesFromAppMessage,
     RequestSubtitlesResponse,
     LocalSubtitlesResponseMessage,
-    WebSocketCommandResponseMessage,
+    ExternalCommandResponseMessage,
     SubtitleTrack,
     LoadSubtitlesMessage,
     RequestCopyHistoryMessage,
@@ -203,6 +204,14 @@ export default class ChromeExtension {
         };
 
         window.addEventListener('message', this.windowEventListener);
+    }
+
+    get supportsUpdateLastSentenceWithSameSubtitleText() {
+        return this.installed && gte(this.version, '1.24.0');
+    }
+
+    get supportsProgressiveSubtitles() {
+        return this.installed && gte(this.version, '1.24.0');
     }
 
     get supportsDictionaryPlayback() {
@@ -538,11 +547,11 @@ export default class ChromeExtension {
         window.postMessage(command);
     }
 
-    sendWebSocketCommandResponse(messageId: string, response: WebSocketCommandResponseMessage['response']) {
-        const command: AsbPlayerCommand<WebSocketCommandResponseMessage> = {
+    sendExternalCommandResponse(messageId: string, response: ExternalCommandResponseMessage['response']) {
+        const command: AsbPlayerCommand<ExternalCommandResponseMessage> = {
             sender: 'asbplayerv2',
             message: {
-                command: 'web-socket-command-response',
+                command: 'external-command-response',
                 messageId,
                 response,
             },
@@ -578,13 +587,14 @@ export default class ChromeExtension {
         return this._createResponsePromise(messageId);
     }
 
-    requestCopyHistory(count: number) {
+    requestCopyHistory(count: number, cardIds?: string[]) {
         const messageId = uuidv4();
         const command: AsbPlayerCommand<RequestCopyHistoryMessage> = {
             sender: 'asbplayerv2',
             message: {
                 command: 'request-copy-history',
                 count,
+                cardIds,
                 messageId,
             },
         };
@@ -1049,10 +1059,15 @@ export default class ChromeExtension {
         window.postMessage(command);
     }
 
-    requestStatisticsMineSentences(mediaId: string, indexes: number[]) {
+    requestStatisticsMineSentences(mediaId: string, subtitles: readonly SubtitleReference[]) {
         const command: AsbPlayerCommand<DictionaryRequestStatisticsMineSentencesMessage> = {
             sender: 'asbplayerv2',
-            message: { command: 'dictionary-request-statistics-mine-sentences', mediaId, indexes },
+            message: {
+                command: 'dictionary-request-statistics-mine-sentences',
+                mediaId,
+                indexes: subtitles.map((subtitle) => (typeof subtitle === 'number' ? subtitle : subtitle.index)),
+                subtitles,
+            },
         };
         window.postMessage(command);
     }

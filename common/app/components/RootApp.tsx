@@ -1,3 +1,4 @@
+import type { SubtitleHost } from '@project/common/embedded-subtitles/subtitle-source';
 import { asbError } from '@project/common/util/log';
 import type { Fetcher } from '@project/common';
 import type { AsbplayerSettings, SettingsProvider } from '@project/common/settings';
@@ -11,6 +12,7 @@ import type { GlobalState, GlobalStateProvider } from '@project/common/global-st
 import type { DictionaryStorage } from '@project/common/dictionary-db';
 import { DictionaryProvider } from '@project/common/dictionary-db';
 import type { LogProvider } from '@project/common/util/log';
+import type { AudioTranscodeHost } from '@project/common/audio-transcode';
 
 interface Props {
     origin: string;
@@ -22,6 +24,8 @@ interface Props {
     globalStateProvider: GlobalStateProvider;
     extension: ChromeExtension;
     logProvider: LogProvider;
+    audioTranscodeHost: AudioTranscodeHost;
+    subtitleHost: SubtitleHost;
 }
 
 const RootApp = ({
@@ -34,6 +38,8 @@ const RootApp = ({
     globalStateProvider,
     fetcher,
     logProvider,
+    audioTranscodeHost,
+    subtitleHost,
 }: Props) => {
     const dictionaryProvider = useMemo(() => new DictionaryProvider(dictionaryStorage), [dictionaryStorage]);
     const [settings, setSettings] = useState<AsbplayerSettings>();
@@ -111,6 +117,8 @@ const RootApp = ({
             logoUrl={logoUrl}
             dictionaryProvider={dictionaryProvider}
             logProvider={logProvider}
+            audioTranscodeHost={audioTranscodeHost}
+            subtitleHost={subtitleHost}
             settingsProvider={settingsProvider}
             settings={settings}
             globalState={globalState}

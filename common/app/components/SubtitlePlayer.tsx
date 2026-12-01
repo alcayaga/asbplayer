@@ -1,8 +1,9 @@
+import { subtitleKey } from '@project/common/subtitle-reader/subtitle-stream';
 import { effectiveSettings } from '@project/common/settings/settings-recipes';
 import type { ForwardedRef, ReactNode, Ref } from 'react';
 import React, { useCallback, useEffect, useMemo, useState, useRef, useImperativeHandle } from 'react';
 import { makeStyles } from '@mui/styles';
-import type { Theme } from '@mui/material';
+import type { Theme } from '@mui/material/styles';
 import type {
     ContextProp,
     ItemProps,
@@ -38,6 +39,8 @@ import {
     mockSurroundingSubtitles,
     surroundingSubtitlesAroundInterval,
     extractText,
+    copySubtitleText,
+    enabledSubtitlesInDisplayOrder,
 } from '@project/common/util';
 import type { SubtitleCollection } from '@project/common/subtitle-collection';
 import type { RichTextWindow, RenderedRichText, SubtitleAnnotations } from '@project/common/annotations';
@@ -48,6 +51,7 @@ import {
     emptyRichTextWindow,
     renderRichTextForSubtitle,
     ASB_SUBTITLE_INDEX_ATTRIBUTE,
+    ASB_TOKEN_CONTAINER_CLASS,
 } from '@project/common/annotations';
 import type { KeyBinder } from '@project/common/key-binder';
 import { useRecipeKeyBindings } from '@project/common/hooks/use-recipe-key-bindings';
@@ -65,15 +69,19 @@ import TableRow from '@mui/material/TableRow';
 import Tooltip from '@project/common/components/Tooltip';
 import Typography from '@mui/material/Typography';
 import TextField from '@mui/material/TextField';
-import type Clock from '@project/common/playback/timing/clock';
+import type Clock from '@project/common/playback/media/clock';
 import { useAppBarHeight } from '@project/common/hooks/use-app-bar-height';
-import type { MineSubtitleParams } from '@project/common/app/hooks/use-app-web-socket-commands';
+import type { MineSubtitleParams } from '@project/common/app/hooks/use-app-external-commands';
 import { useSubtitleFind } from '@project/common/app/hooks/use-subtitle-find';
 import { isMobile } from 'react-device-detect';
 import type { ExtensionMessage } from '@project/common/app/services/chrome-extension';
 import type ChromeExtension from '@project/common/app/services/chrome-extension';
-import type { MineSubtitleCommand, WebSocketCommandDispatcher } from '@project/common/web-socket-client';
-import { localMediaId } from '@project/common/web-socket-client/web-socket-media';
+import type {
+    MineSubtitleCommand,
+    ExternalCommandDispatcher,
+    ForceCaptureKind,
+} from '@project/common/external-commands';
+import { localMediaId } from '@project/common/external-commands/media';
 import { clampSubtitlePlayerWidth } from '@project/common/app/components/video-subtitle-split';
 import { useTokenSelection } from '@project/common/app/hooks/use-token-selection';
 import '@project/common/app/components/subtitles.css';
@@ -530,7 +538,7 @@ const renderSubtitleRow = (index: number, subtitle: DisplaySubtitleModel, contex
     />
 );
 
-const computeSubtitleItemKey = (_index: number, subtitle: DisplaySubtitleModel) => subtitle.index;
+const computeSubtitleItemKey = (_index: number, subtitle: DisplaySubtitleModel) => subtitleKey(subtitle);
 
 const subtitleTableComponents: TableComponents<DisplaySubtitleModel, SubtitleRowContext> = {
     Scroller: SubtitleScroller,
@@ -669,7 +677,9 @@ interface SubtitlePlayerProps {
         surroundingSubtitles: SubtitleModel[],
         postMineAction: PostMineAction,
         forceUseGivenSubtitle?: boolean,
-        cardTextFieldValues?: CardTextFieldValues
+        cardTextFieldValues?: CardTextFieldValues,
+        cardId?: string,
+        forceCapture?: ForceCaptureKind[]
     ) => void;
     onOffsetChange: (offset: number) => void;
     onToggleSubtitleTrack: (track: number) => void;
@@ -700,7 +710,7 @@ interface SubtitlePlayerProps {
     keyBinder: KeyBinder;
     maxResizeWidth: number;
     initialWidth?: number;
-    webSocketCommands?: WebSocketCommandDispatcher;
+    externalCommands?: ExternalCommandDispatcher;
 }
 
 export default function SubtitlePlayer({
@@ -739,7 +749,7 @@ export default function SubtitlePlayer({
     keyBinder,
     maxResizeWidth,
     initialWidth,
-    webSocketCommands,
+    externalCommands,
 }: SubtitlePlayerProps) {
     useRecipeKeyBindings(keyBinder, settings, onSettingsChanged, disableKeyEvents, subtitles);
     const playbackSettings = useMemo(() => effectiveSettings(settings), [settings]);
@@ -748,6 +758,10 @@ export default function SubtitlePlayer({
     clockRef.current = clock;
     const subtitleListRef = useRef<DisplaySubtitleModel[]>([]);
     subtitleListRef.current = subtitles;
+    const playbackStateRef = useRef(playbackState);
+    playbackStateRef.current = playbackState;
+    const disabledSubtitleTracksRef = useRef(disabledSubtitleTracks);
+    disabledSubtitleTracksRef.current = disabledSubtitleTracks;
 
     const virtuosoRef = useRef<TableVirtuosoHandle>(null);
     const scrollerElementRef = useRef<HTMLElement | null>(null);
@@ -1176,6 +1190,24 @@ export default function SubtitlePlayer({
     }, [clock, subtitles, length]);
 
     useEffect(() => {
+        return keyBinder.bindCopyCurrentSubtitle(
+            () => {
+                const state = playbackStateRef.current;
+                const current = state
+                    ? state.showingSubtitleIndexes
+                          .filter((index) => !state.hiddenSubtitleIndexes?.includes(index))
+                          .map((index) => subtitleListRef.current[index])
+                          .filter((subtitle) => subtitle !== undefined)
+                    : subtitleCollectionRef.current.subtitlesAt(clockRef.current.time({ maxMs: lengthRef.current }))
+                          .showing;
+
+                return copySubtitleText(enabledSubtitlesInDisplayOrder(current, disabledSubtitleTracksRef.current));
+            },
+            () => disableKeyEventsRef.current
+        );
+    }, [keyBinder]);
+
+    useEffect(() => {
         return keyBinder.bindCopy(
             (event, subtitle) => {
                 event.preventDefault();
@@ -1194,8 +1226,8 @@ export default function SubtitlePlayer({
         onCopy,
     ]);
 
-    const copyFromWebSocketClient = useCallback(
-        ({ postMineAction, text, word, definition, customFieldValues }: MineSubtitleParams) => {
+    const copyFromExternalCommandClient = useCallback(
+        ({ postMineAction, text, word, definition, customFieldValues, cardId, forceCapture }: MineSubtitleParams) => {
             if (!subtitles || subtitles.length === 0) {
                 return false;
             }
@@ -1228,7 +1260,7 @@ export default function SubtitlePlayer({
                     definition,
                     customFieldValues,
                 };
-                onCopy(subtitle, surroundingSubtitles, postMineAction, true, cardTextFieldValues);
+                onCopy(subtitle, surroundingSubtitles, postMineAction, true, cardTextFieldValues, cardId, forceCapture);
                 return true;
             }
 
@@ -1246,7 +1278,13 @@ export default function SubtitlePlayer({
 
     useEffect(() => {
         const onMineSubtitle = async ({
-            body: { fields: receivedFields, postMineAction: receivedPostMineAction, mediaId },
+            body: {
+                fields: receivedFields,
+                postMineAction: receivedPostMineAction,
+                mediaId,
+                asbplayerCardId,
+                forceCapture,
+            },
         }: MineSubtitleCommand) => {
             if (mediaId !== undefined && mediaId !== localMediaId(extension.id)) {
                 return false;
@@ -1270,11 +1308,19 @@ export default function SubtitlePlayer({
                     .filter((entry) => entry !== undefined)
             );
             const postMineAction = receivedPostMineAction ?? PostMineAction.showAnkiDialog;
-            return copyFromWebSocketClient({ postMineAction, text, word, definition, customFieldValues });
+            return copyFromExternalCommandClient({
+                postMineAction,
+                text,
+                word,
+                definition,
+                customFieldValues,
+                cardId: asbplayerCardId,
+                forceCapture,
+            });
         };
 
-        return webSocketCommands?.setHandlers({ onMineSubtitle });
-    }, [webSocketCommands, extension, settings, copyFromWebSocketClient]);
+        return externalCommands?.setHandlers({ onMineSubtitle });
+    }, [externalCommands, extension, settings, copyFromExternalCommandClient]);
 
     useEffect(() => {
         if (extension.installed) {
@@ -1283,10 +1329,10 @@ export default function SubtitlePlayer({
                     return;
                 }
 
-                copyFromWebSocketClient(message.data as CopySubtitleWithAdditionalFieldsMessage);
+                copyFromExternalCommandClient(message.data as CopySubtitleWithAdditionalFieldsMessage);
             });
         }
-    }, [extension, copyFromWebSocketClient]);
+    }, [extension, copyFromExternalCommandClient]);
 
     useEffect(() => {
         return keyBinder.bindToggleSubtitleTrackInList(
@@ -1553,7 +1599,7 @@ export default function SubtitlePlayer({
     return (
         <Paper
             square
-            className={`${classes.container} asbplayer-token-container`}
+            className={`${classes.container} ${ASB_TOKEN_CONTAINER_CLASS}`}
             tabIndex={-1}
             style={{
                 width: resizable ? width : 'auto',

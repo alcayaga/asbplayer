@@ -1,3 +1,10 @@
+import {
+    displaySubtitleSnapshot,
+    SubtitleStream,
+    subtitleSourceNames,
+    resolveSubtitleReference,
+} from '@project/common/subtitle-reader/subtitle-stream';
+import type { SubtitleSourceState, SubtitleSourceUpdate } from '@project/common/subtitle-reader/subtitle-stream';
 import PlaybackEngine, {
     formatRecipeNotification,
     formatRecipeSettingLockedNotification,
@@ -36,6 +43,8 @@ import {
     VideoDataUiOpenReason,
 } from '@project/common';
 import type {
+    SubtitleSourceMessage,
+    SubtitleSourceToVideoMessage,
     AckMessage,
     AnkiUiSavedState,
     AudioBase64Message,
@@ -47,6 +56,7 @@ import type {
     CurrentTimeToVideoMessage,
     EncodeMp3InServiceWorkerMessage,
     ExtensionSyncMessage,
+    LoadableSubtitleTrack,
     ImageCaptureParams,
     NotificationDialogMessage,
     OffsetFromVideoMessage,
@@ -64,6 +74,7 @@ import type {
     PlayModeMessage,
     PlayModesMessage,
     ReadyFromVideoMessage,
+    InitToVideoMessage,
     ReadyStateFromVideoMessage,
     RecordMediaAndForwardSubtitleMessage,
     RequestingActiveTabPermissionMessage,
@@ -82,6 +93,7 @@ import type {
     StopRecordingResponse,
     SubtitleModel,
     SubtitlesToVideoMessage,
+    SubtitlesUpdatedFromVideoMessage,
     TakeScreenshotFromExtensionMessage,
     VideoDisappearedMessage,
     VideoHeartbeatMessage,
@@ -132,7 +144,7 @@ import { HoveredToken } from '@project/common/annotations';
 import { v4 as uuidv4 } from 'uuid';
 import { debounced } from '@project/extension/src/services/debounced';
 
-import VideoFrameTimingDriver from '@project/common/playback/timing/video-frame-timing-driver';
+import VideoFrameTimingDriver from '@project/common/playback/media/video-frame-timing-driver';
 import InterpolatedContentClock from '@project/extension/src/services/interpolated-content-clock';
 import { mediaSourceIdentity } from '@project/extension/src/pages/util';
 import { isFirefoxBuild } from '@project/extension/src/services/build-flags';
@@ -146,6 +158,7 @@ document.dispatchEvent(new CustomEvent('asbplayer-query-netflix'));
 const youtube = /(m|www)\.youtube\.com/.test(window.location.host);
 const disneyPlus = /www\.disneyplus\..+/.test(window.location.host);
 const crunchyroll = /(www\.)?crunchyroll\.com/.test(window.location.host);
+const isHboMax = /(^|\.)(hbo)?max\.com$/.test(window.location.hostname);
 
 interface DisneyPlaybackEventDetail {
     readonly timestampMs: number;
@@ -199,13 +212,14 @@ const subtitleParsingSettingsKeys = [
 type SubtitleParsingSettings = Pick<AsbplayerSettings, (typeof subtitleParsingSettingsKeys)[number]>;
 
 interface SubtitleSource {
-    readonly files: File[];
-    readonly flatten: boolean;
+    readonly tracks: LoadableSubtitleTrack[];
     settings: SubtitleParsingSettings;
     offset: number;
 }
 
 export default class Binding {
+    private readonly subtitleStream = new SubtitleStream();
+
     private readonly _fallbackVideoSrc = uuidv4();
 
     subscribed: boolean = false;
@@ -221,6 +235,7 @@ export default class Binding {
 
     private _recordingState: RecordingState = RecordingState.notRecording;
     recordingPostMineAction?: PostMineAction;
+    recordingCardId?: string;
     wasPlayingBeforeRecordingMedia?: boolean;
     postMinePlayback: PostMinePlayback = PostMinePlayback.remember;
     seekableTracks: SeekableTracks = calculateSeekableTracksValue([0]);
@@ -268,6 +283,7 @@ export default class Binding {
     recordMedia: boolean;
 
     private seekedListener?: EventListener;
+    private recordingPauseListener?: EventListener;
     private videoChangeListener?: EventListener;
     private canPlayListener?: EventListener;
     private mouseMoveListener?: (event: MouseEvent) => void;
@@ -437,7 +453,10 @@ export default class Binding {
     }
 
     subtitlesChanged(options?: { readonly timingChanged?: boolean }): void {
-        this.playbackEngine.subtitlesChanged(this.subtitleController.subtitles, options);
+        this.playbackEngine.subtitlesChanged(this.subtitleController.subtitles, {
+            ...options,
+            sources: this.subtitleStream.sourceStates(),
+        });
     }
 
     adjustPlaybackRate(delta: number): void {
@@ -529,6 +548,7 @@ export default class Binding {
             appIntegration: true,
             autoPauseCorrectionDisabled: disneyPlus,
             subtitles,
+            sources: this.subtitleStream.sourceStates(),
             playbackModesDisabled: false,
             playbackModesSuppressed: this.recordingMedia,
             playbackPositionKeys: this._playbackPositionKeys(
@@ -541,6 +561,11 @@ export default class Binding {
                     playbackRate: () => this.video.playbackRate,
                     durationMs: () => this.video.duration * 1000,
                     currentTimeMs: () => this.currentTimeMs,
+                    ready: () => this.video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA,
+                    preservesPitch: () => this.video.preservesPitch,
+                    volume: () => this.video.volume,
+                    muted: () => this.video.muted,
+                    subscribePlaybackRequests: () => () => {},
                     hasVideoTrack: () =>
                         video.readyState >= HTMLMediaElement.HAVE_METADATA &&
                         video.videoWidth > 0 &&
@@ -575,9 +600,6 @@ export default class Binding {
                             src: this._registeredVideoSrc,
                         };
                         void browser.runtime.sendMessage(command);
-                        if (this.recordingMedia && this.recordingPostMineAction !== undefined) {
-                            void this._toggleRecordingMedia(this.recordingPostMineAction);
-                        }
                     },
                     onSeeked: () => this.seekedListener?.(new Event('seeked')),
                     onPlaybackRateChanged: (playbackRate) => {
@@ -606,6 +628,9 @@ export default class Binding {
                 seek: async (targetTimestampMs) => {
                     await this.seek(targetTimestampMs);
                 },
+                setMuted: (muted) => {
+                    this.video.muted = muted;
+                },
                 setPlaybackRate: (playbackRate) => {
                     if (this.video.playbackRate !== playbackRate) this.video.playbackRate = playbackRate;
                 },
@@ -615,12 +640,18 @@ export default class Binding {
                     this.subtitleController.playbackStateChanged(state);
                     this._notifyPlaybackState(state);
                 },
-                playbackPositionChanged: (position) => {
+                playbackPositionChanged: (position, ready) => {
                     if (position === undefined) {
                         this.notificationController.hide();
                         this.notificationController.onAction = undefined;
+                        this.notificationController.onClose = undefined;
+                        this.notificationController.onTimeout = undefined;
                         return;
                     }
+                    this.notificationController.onClose = () => this.playbackEngine.dismissPlaybackPosition();
+                    this.notificationController.onTimeout = () => {
+                        if (ready) this.playbackEngine.dismissPlaybackPosition();
+                    };
                     this.notificationController.onAction = () => {
                         void this.playbackEngine.resumePlaybackPosition();
                     };
@@ -747,7 +778,7 @@ export default class Binding {
         });
         let bound = false;
 
-        if (this.video.readyState === 4) {
+        if (this.video.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) {
             this._bind();
             bound = true;
         } else {
@@ -812,7 +843,7 @@ export default class Binding {
         asbTrace('playback/binding', 'Media-owner bind finished');
     }
 
-    _notifyReady() {
+    _notifyReady(channelId?: string) {
         asbTrace('playback/binding', 'Sending media-ready state', {
             durationMs: this.video.duration * 1000,
             currentTimeMs: this.currentTimeMs,
@@ -824,6 +855,7 @@ export default class Binding {
             sender: 'asbplayer-video',
             message: {
                 command: 'ready',
+                channelId,
                 duration: this.video.duration,
                 currentTime: this.currentTimeMs / 1000,
                 paused: this.video.paused,
@@ -838,6 +870,14 @@ export default class Binding {
     }
 
     _subscribe() {
+        // Recording must respond to pauses even when no subtitles are loaded and
+        // the playback engine's timing driver is unbound.
+        this.recordingPauseListener = () => {
+            if (!this.recordingMedia || this.recordingPostMineAction === undefined) return;
+            void this._toggleRecordingMedia(this.recordingPostMineAction, this.recordingCardId);
+        };
+        this.video.addEventListener('pause', this.recordingPauseListener);
+
         this.seekedListener = () => {
             const currentTimeCommand: VideoToExtensionCommand<CurrentTimeFromVideoMessage> = {
                 sender: 'asbplayer-video',
@@ -1004,6 +1044,7 @@ export default class Binding {
                 sender: 'asbplayer-video',
                 message: {
                     command: 'heartbeat',
+                    realSrc: this.video.currentSrc || this.video.src,
                     subscribed: this.subscribed,
                     synced: this._synced,
                     syncedTimestamp: this._syncedTimestamp,
@@ -1031,7 +1072,7 @@ export default class Binding {
             if (request.sender === 'asbplayer-extension-to-video' && request.src === this._registeredVideoSrc) {
                 switch (request.message.command) {
                     case 'init':
-                        this._notifyReady();
+                        this._notifyReady((request.message as InitToVideoMessage).channelId);
                         break;
                     case 'ready':
                         // ignore
@@ -1050,7 +1091,43 @@ export default class Binding {
                     case 'close':
                         // ignore
                         break;
+                    case 'subtitleSource': {
+                        if (this.applySubtitleSource((request.message as SubtitleSourceToVideoMessage).update)) {
+                            this.videoDataSyncController.cancelSubtitleLoad({ clearSubtitles: false });
+                        }
+                        break;
+                    }
+                    case 'requestSubtitleSource': {
+                        void browser.runtime.sendMessage({
+                            sender: 'asbplayer-video',
+                            src: this._registeredVideoSrc,
+                            message: {
+                                command: 'subtitleSource',
+                                update: {
+                                    type: 'snapshot',
+                                    ...this.subtitleStream.sourceSnapshot(),
+                                    offset: this.playbackEngine.currentSubtitleOffset,
+                                },
+                            } satisfies SubtitleSourceMessage,
+                        });
+                        // Generated annotations are separate from the source snapshot.
+                        const annotated = this.subtitleController.subtitles.filter(
+                            (subtitle) => subtitle.tokenization !== undefined
+                        );
+                        if (annotated.length) {
+                            void browser.runtime.sendMessage({
+                                sender: 'asbplayer-video',
+                                src: this._registeredVideoSrc,
+                                message: {
+                                    command: 'subtitlesUpdated',
+                                    updatedSubtitles: annotated,
+                                } satisfies SubtitlesUpdatedFromVideoMessage,
+                            });
+                        }
+                        break;
+                    }
                     case 'subtitles': {
+                        this.videoDataSyncController.cancelSubtitleLoad({ clearSubtitles: false });
                         this._subtitleSource = undefined;
                         const subtitlesMessage = request.message as SubtitlesToVideoMessage;
                         const subtitles: SubtitleModel[] = subtitlesMessage.value;
@@ -1131,7 +1208,10 @@ export default class Binding {
                                     });
                                 }
                             } else {
-                                void this._toggleRecordingMedia(copySubtitleMessage.postMineAction);
+                                void this._toggleRecordingMedia(
+                                    copySubtitleMessage.postMineAction,
+                                    copySubtitleMessage.id
+                                );
                             }
 
                             void this.mobileVideoOverlayController.updateModel();
@@ -1224,6 +1304,8 @@ export default class Binding {
                         break;
                     case 'recording-finished':
                         this.recordingState = RecordingState.notRecording;
+                        this.recordingPostMineAction = undefined;
+                        this.recordingCardId = undefined;
                         this.recordingMediaStartedTimestamp = undefined;
 
                         switch (this.postMinePlayback) {
@@ -1409,10 +1491,14 @@ export default class Binding {
             void this.seek(timestamp);
         });
         this.unsubscribeStatisticsSubtitleMine = this.dictionary.onRequestStatisticsMineSentences(
-            (_mediaId, indexes) => {
-                const index = indexes[0];
-                if (index === undefined) return;
-                const [resolvedSubtitle, resolvedSurroundingSubtitles] = this.subtitleController.subtitleAtIndex(index);
+            (_mediaId, references) => {
+                const reference = references[0];
+                if (reference === undefined) return;
+                const subtitle = resolveSubtitleReference(this.subtitleController.subtitles, reference);
+                if (!subtitle) return;
+                const [resolvedSubtitle, resolvedSurroundingSubtitles] = this.subtitleController.subtitleAtIndex(
+                    subtitle.index
+                );
                 if (resolvedSubtitle === null || resolvedSurroundingSubtitles === null) return;
                 void this._copySubtitle({
                     command: 'copy-subtitle',
@@ -1558,6 +1644,11 @@ export default class Binding {
             this.canPlayListener = undefined;
         }
 
+        if (this.recordingPauseListener) {
+            this.video.removeEventListener('pause', this.recordingPauseListener);
+            this.recordingPauseListener = undefined;
+        }
+
         if (this.disneyPlusTimeListener) {
             document.removeEventListener('asbplayer-disney-plus-time', this.disneyPlusTimeListener);
             this.disneyPlusTimeListener = undefined;
@@ -1666,12 +1757,17 @@ export default class Binding {
         customFieldValues,
         isBulkExport,
         noteId,
+        id: cardId,
+        forceCapture,
     }: CopySubtitleMessage) {
         if (!subtitle || !surroundingSubtitles) {
             return;
         }
 
-        if (this.recordMedia && this.recordingMedia) {
+        const recordMedia = this.recordMedia || (forceCapture?.includes('audio') ?? false);
+        const takeScreenshot = this.takeScreenshot || (forceCapture?.includes('image') ?? false);
+
+        if (recordMedia && this.recordingMedia) {
             return;
         }
 
@@ -1681,27 +1777,28 @@ export default class Binding {
 
         const mediaTimestamp = subtitleTimestampWithDelay(subtitle, this.imageDelay);
 
-        if (this.takeScreenshot) {
+        if (takeScreenshot) {
             await this._prepareScreenshot();
         }
 
-        if (this.recordMedia && this.recordingMedia) {
+        if (recordMedia && this.recordingMedia) {
             // In case recording state changed during the await above
             return;
         }
 
         let animatedWebpArmed = false;
 
-        if (this.recordMedia) {
+        if (recordMedia) {
             this.recordingState = RecordingState.requested;
             this.recordingPostMineAction = postMineAction;
+            this.recordingCardId = cardId;
             this.wasPlayingBeforeRecordingMedia = !this.video.paused;
             this.recordingMediaStartedTimestamp = this.currentTimeMs;
-            this.recordingMediaWithScreenshot = this.takeScreenshot;
+            this.recordingMediaWithScreenshot = takeScreenshot;
 
             // Negotiate and open the tab-capture stream before seeking, so it's already flowing by the
             // time playback resumes at the padding-adjusted start (see animated-webp-capture.ts).
-            if (this.takeScreenshot && this.mediaFragmentFormat === 'webp' && !isFirefoxBuild) {
+            if (takeScreenshot && this.mediaFragmentFormat === 'webp' && !isFirefoxBuild) {
                 animatedWebpArmed = await this._armAnimatedWebpCapture();
             }
 
@@ -1722,8 +1819,8 @@ export default class Binding {
                 command: 'record-media-and-forward-subtitle',
                 subtitle: subtitle,
                 surroundingSubtitles: surroundingSubtitles,
-                record: this.recordMedia,
-                screenshot: this.takeScreenshot,
+                record: recordMedia,
+                screenshot: takeScreenshot,
                 url: this.url(subtitle.start, subtitle.end),
                 mediaTimestamp,
                 subtitleFileName: this.subtitleFileName(subtitle.track),
@@ -1739,6 +1836,7 @@ export default class Binding {
                 isBulkExport,
                 noteId,
                 animatedWebpArmed,
+                id: cardId,
                 ...this._imageCaptureParams,
             },
             src: this._registeredVideoSrc,
@@ -1752,7 +1850,7 @@ export default class Binding {
         await this._copySubtitle(message);
     }
 
-    async _toggleRecordingMedia(postMineAction: PostMineAction) {
+    async _toggleRecordingMedia(postMineAction: PostMineAction, cardId?: string) {
         if (this.recordingState === RecordingState.requested) {
             return;
         }
@@ -1771,6 +1869,7 @@ export default class Binding {
                     videoDuration: this.video.duration * 1000,
                     url: this.url(this.recordingMediaStartedTimestamp!, currentTimestamp),
                     subtitleFileName: this.subtitleFileName(),
+                    id: cardId,
                     ...this._imageCaptureParams,
                     ...this._surroundingSubtitlesAroundInterval(this.recordingMediaStartedTimestamp!, currentTimestamp),
                 },
@@ -1793,6 +1892,7 @@ export default class Binding {
                 this.recordingMediaStartedTimestamp = timestamp;
                 this.recordingMediaWithScreenshot = this.takeScreenshot;
                 this.recordingPostMineAction = postMineAction;
+                this.recordingCardId = cardId;
 
                 if (this.video.paused) {
                     await this.play();
@@ -1810,6 +1910,7 @@ export default class Binding {
                     url: this.url(timestamp),
                     subtitleFileName: this.subtitleFileName(),
                     imageDelay: this.imageDelay,
+                    id: cardId,
                     ...this._imageCaptureParams,
                 },
                 src: this._registeredVideoSrc,
@@ -1846,6 +1947,7 @@ export default class Binding {
         const noSubtitles = this.subtitleController.subtitles.length === 0;
         const audioPaddingStart = noSubtitles ? 0 : this.audioPaddingStart;
         const audioPaddingEnd = noSubtitles ? 0 : this.audioPaddingEnd;
+        this.recordingPostMineAction = PostMineAction.showAnkiDialog;
         this.recordingState = RecordingState.requested;
         this.recordingMediaStartedTimestamp = this.currentTimeMs;
         const rerecordSeekTargetMs = Math.max(0, start - audioPaddingStart);
@@ -1877,7 +1979,7 @@ export default class Binding {
         asbTrace('playback/binding', 'Seeking media owner', {
             requestedTimestampMs: timestampMs,
             clampedTimestampMs,
-            route: netflix ? 'netflix' : disneyPlus ? 'disney-plus' : 'video-element',
+            route: netflix ? 'netflix' : disneyPlus ? 'disney-plus' : isHboMax ? 'hbo-player-api' : 'video-element',
         });
 
         if (netflix) {
@@ -1915,7 +2017,19 @@ export default class Binding {
                 );
             });
         } else if (!(crunchyroll && this._seekCrunchyroll(clampedTimestampMs / 1000))) {
-            seekWithNudge(this.video, clampedTimestampMs / 1000);
+            if (isHboMax) {
+                const handled = !this.video.dispatchEvent(
+                    new CustomEvent('asbplayer-hbo-max-seek', {
+                        detail: clampedTimestampMs,
+                        bubbles: true,
+                        composed: true,
+                        cancelable: true,
+                    })
+                );
+                if (!handled) this.video.currentTime = clampedTimestampMs / 1000; // Avoid the extra nudge seek on HBO even when the player API is unavailable.
+            } else {
+                seekWithNudge(this.video, clampedTimestampMs / 1000);
+            }
         }
     }
 
@@ -1947,7 +2061,7 @@ export default class Binding {
         } catch {
             // Ignore exception
 
-            if (this.video.readyState !== 4) {
+            if (this.video.readyState !== HTMLMediaElement.HAVE_ENOUGH_DATA) {
                 // Deal with Amazon Prime player pausing in the middle of play, without loss of generality
                 return new Promise((resolve, reject) => {
                     const listener = () => {
@@ -2044,8 +2158,18 @@ export default class Binding {
         return cropAndResize(maxWidth, maxHeight, rect, tabImageDataUrl, false);
     }
 
-    async loadSubtitles(files: File[], flatten: boolean, syncWithAsbplayerId?: string) {
+    /**
+     * Loads selected tracks; each group's fileParts belong to one track, and
+     * group order defines track indexes. Parses locally or delegates to the app
+     * according to the subtitle-list preference. Local loading also syncs files
+     * to an already-synced app, or the app explicitly named by syncWithAsbplayerId.
+     */
+    async loadSubtitles(
+        tracks: LoadableSubtitleTrack[],
+        { syncWithAsbplayerId, signal }: { syncWithAsbplayerId?: string; signal?: AbortSignal } = {}
+    ) {
         this._subtitleSource = undefined;
+        if (!signal) this.videoDataSyncController.cancelSubtitleLoad({ clearSubtitles: true });
         const {
             streamingSubtitleListPreference,
             subtitleRegexFilter,
@@ -2060,33 +2184,43 @@ export default class Binding {
             'convertNetflixRuby',
         ]);
         const syncWithAsbplayerTab = async (withSyncedAsbplayerOnly: boolean, withAsbplayerId: string | undefined) => {
+            // The existing sync protocol carries a flat file list. Include each
+            // file's group index so the app can reconstruct the selected tracks.
             const syncMessage: VideoToExtensionCommand<ExtensionSyncMessage> = {
                 sender: 'asbplayer-video',
                 message: {
                     command: 'sync',
-                    subtitles: await Promise.all(
-                        files.map(async (f) => {
-                            const base64 = bufferToBase64(await f.arrayBuffer());
-
-                            return {
-                                name: f.name,
-                                base64: base64,
-                            };
-                        })
-                    ),
+                    subtitles: (
+                        await Promise.all(
+                            tracks.map(async ({ fileParts }, track) =>
+                                Promise.all(
+                                    // Preserve empty selected slots for clients receiving serialized files.
+                                    (fileParts.length ? fileParts : [new File([], '.srt')]).map(
+                                        async (subtitleSourceFile) => ({
+                                            name: subtitleSourceFile.name,
+                                            base64: bufferToBase64(await subtitleSourceFile.arrayBuffer()),
+                                            track,
+                                        })
+                                    )
+                                )
+                            )
+                        )
+                    ).flat(),
+                    // Older app versions only understand the all-files flattening flag.
+                    flatten: tracks.some(({ fileParts }) => fileParts.length > 1),
                     withSyncedAsbplayerOnly,
                     withAsbplayerId,
                 },
                 src: this._registeredVideoSrc,
             };
-            void browser.runtime.sendMessage(syncMessage);
+            signal?.throwIfAborted();
+            await browser.runtime.sendMessage(syncMessage);
         };
 
         switch (streamingSubtitleListPreference) {
             case SubtitleListPreference.noSubtitleList: {
                 const source: SubtitleSource = {
-                    files: [...files],
-                    flatten,
+                    tracks: tracks.map(({ fileParts }) => ({ fileParts: [...fileParts] })),
                     settings: {
                         subtitleRegexFilter,
                         subtitleRegexFilterTextReplacement,
@@ -2112,14 +2246,60 @@ export default class Binding {
                     asbWarn('video/binding', 'Failed to sync with asbplayer tab when loading subtitles:', error);
                 }
 
+                signal?.throwIfAborted();
                 this._subtitleSource = source;
-                this._updateSubtitles(subtitles, flatten ? [files[0].name] : files.map((f) => f.name));
+                this._updateSubtitles(
+                    subtitles,
+                    tracks.map(({ fileParts }) => {
+                        const firstFilePart = fileParts[0];
+                        return firstFilePart?.name ?? '';
+                    })
+                );
                 break;
             }
             case SubtitleListPreference.app:
                 await syncWithAsbplayerTab(false, undefined);
                 break;
         }
+    }
+
+    /**
+     * The producer stays with the video in either list mode; app mode opens a list consuming its updates.
+     */
+    async loadProgressiveSubtitles(
+        tracks: LoadableSubtitleTrack[],
+        pending: readonly Pick<SubtitleSourceState, 'track' | 'loadId' | 'name'>[],
+        signal: AbortSignal,
+        { isNewSource, syncWithAsbplayerId }: { isNewSource: boolean; syncWithAsbplayerId?: string }
+    ): Promise<void> {
+        const settings = await this.settings.getAll();
+        const subtitles = await this._parseSubtitles({
+            tracks,
+            settings,
+            offset: this.playbackEngine.lastSubtitleOffset,
+        });
+        signal.throwIfAborted();
+        const source = new SubtitleStream();
+        source.replace(
+            subtitles,
+            tracks.map(({ fileParts }) => fileParts[0]?.name ?? '')
+        );
+        for (const track of pending) source.update({ type: 'start', ...track });
+        await browser.runtime.sendMessage({
+            sender: 'asbplayer-video',
+            src: this._registeredVideoSrc,
+            message: {
+                command: 'sync',
+                subtitles: [],
+                subtitleSource: { tracks: source.sourceStates() },
+                withSyncedAsbplayerOnly:
+                    settings.streamingSubtitleListPreference === SubtitleListPreference.noSubtitleList &&
+                    syncWithAsbplayerId === undefined,
+                withAsbplayerId: syncWithAsbplayerId,
+            } satisfies ExtensionSyncMessage,
+        });
+        signal.throwIfAborted();
+        this.updateSubtitleSource({ type: 'snapshot', ...source.sourceSnapshot() }, { isNewSource });
     }
 
     private async _parseSubtitles(source: SubtitleSource) {
@@ -2131,7 +2311,7 @@ export default class Binding {
             convertNetflixRuby: settings.convertNetflixRuby,
             pgsParserWorkerFactory,
         });
-        const subtitles = await reader.subtitles(source.files, source.flatten);
+        const subtitles = await reader.subtitles(source.tracks);
         return subtitles.map((subtitle, index) => ({
             ...subtitle,
             start: subtitle.start + source.offset,
@@ -2156,9 +2336,14 @@ export default class Binding {
         asbTrace('playback/binding', 'Reloading media-owner subtitles', {
             subtitleCount: subtitles.length,
             trackCount: nonEmptyTrackIndexes.length,
-            fileCount: subtitleFileNames.length,
+            fileCount: source.tracks.reduce((count, { fileParts }) => count + fileParts.length, 0),
+            subtitleFileNames,
+            subtitleCountsByTrack: source.tracks.map(
+                (_, track) => subtitles.filter((subtitle) => subtitle.track === track).length
+            ),
         });
-        this.subtitleController.subtitles = subtitles;
+        this.subtitleStream.replace(subtitles, subtitleFileNames);
+        this.subtitleController.subtitles = [...this.subtitleStream.snapshot().subtitles];
         this.subtitleController.cacheHtml();
         this.subtitleController.refreshCurrentSubtitle = true;
 
@@ -2172,11 +2357,84 @@ export default class Binding {
         void this.mobileVideoOverlayController.updateModel();
     }
 
+    /** Seals retained tracks whose producers were interrupted by a failed reload. */
+    failSubtitleLoad(error: string): void {
+        for (const { track, loadId, status } of this.subtitleStream.sourceStates()) {
+            if (status === 'loading') this.updateSubtitleSource({ type: 'failed', track, loadId, error });
+        }
+    }
+
+    /** Entry point for progressive producers owned by this video binding. */
+    updateSubtitleSource(update: SubtitleSourceUpdate, options?: { isNewSource: boolean }): void {
+        if (!this.applySubtitleSource(update, options)) return;
+        void browser.runtime.sendMessage({
+            sender: 'asbplayer-video',
+            src: this._registeredVideoSrc,
+            message: {
+                command: 'subtitleSource',
+                update:
+                    update.type === 'snapshot'
+                        ? { ...update, offset: this.playbackEngine.currentSubtitleOffset }
+                        : update,
+            } satisfies SubtitleSourceMessage,
+        });
+    }
+
+    private applySubtitleSource(
+        update: SubtitleSourceUpdate,
+        { isNewSource }: { isNewSource: boolean } = { isNewSource: update.type === 'start' }
+    ): boolean {
+        if (!this.subtitleStream.update(update)) return false;
+        this._subtitleSource = undefined;
+        const snapshot = this.subtitleStream.snapshot();
+        const subtitles = displaySubtitleSnapshot(
+            snapshot,
+            this.subtitleController.subtitles,
+            this.playbackEngine.currentSubtitleOffset
+        );
+        this.subtitleController.setSourceSubtitles(subtitles, snapshot.tracks);
+        const names = subtitleSourceNames(snapshot.tracks);
+        this.subtitleController.subtitleFileNames = names;
+        const initialized = update.type === 'start' || update.type === 'snapshot';
+        if (initialized && isNewSource) this.playbackEngine.dismissPlaybackPosition(); // Cancel the previous resume before new cues can satisfy it, then evaluate the new source's bounds
+        this.subtitlesChanged();
+        if (initialized) {
+            this.playbackEngine.playbackPositionKeysChanged(
+                this._playbackPositionKeys(
+                    snapshot.tracks.map((track) => track.track),
+                    names
+                ),
+                { isNewSource }
+            );
+            this.ankiUiSavedState = undefined;
+            this._syncedTimestamp = Date.now();
+            this._lastSyncedLocation = window.location.href;
+        }
+        this._synced = true;
+        if (update.type === 'failed') {
+            asbError('playback/subtitles', 'Progressive subtitle source failed', {
+                track: update.track,
+                loadId: update.loadId,
+                error: update.error,
+            });
+            this.subtitleController.notification({ locKey: 'info.error', replacements: { message: update.error } });
+        }
+        void this.mobileVideoOverlayController.updateModel();
+        return true;
+    }
+
     private _updateSubtitles(subtitles: IndexedSubtitleModel[], subtitleFileNames: string[]) {
+        this.subtitleStream.replace(subtitles, subtitleFileNames);
+        subtitles = [...this.subtitleStream.snapshot().subtitles];
         asbTrace('playback/binding', 'Updating media-owner subtitles', {
             subtitleCount: subtitles.length,
             trackCount: this._nonEmptyTrackIndexes(subtitles).length,
-            fileCount: subtitleFileNames.length,
+            // Files are unavailable when receiving already-parsed cues from the app.
+            fileCount: this._subtitleSource?.tracks.reduce((count, { fileParts }) => count + fileParts.length, 0),
+            subtitleFileNames,
+            subtitleCountsByTrack: subtitleFileNames.map(
+                (_, track) => subtitles.filter((subtitle) => subtitle.track === track).length
+            ),
         });
         this.subtitleController.subtitles = subtitles;
         this.subtitleController.subtitleFileNames = subtitleFileNames;
@@ -2239,13 +2497,14 @@ export default class Binding {
     }
 
     private _resetSubtitles() {
+        this.subtitleStream.replace([], []);
         this._subtitleSource = undefined;
         asbTrace('playback/binding', 'Resetting media-owner subtitles', {
             previousSubtitleCount: this.subtitleController.subtitles.length,
         });
         this.subtitleController.reset();
         this.playbackEngine.playbackPositionKeysChanged([], { isNewSource: true });
-        this.playbackEngine.subtitlesChanged([]);
+        this.playbackEngine.subtitlesChanged([], { sources: [] });
         this.ankiUiSavedState = undefined;
         this._synced = false;
         this._syncedTimestamp = undefined;

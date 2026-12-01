@@ -1,11 +1,16 @@
+import { displaySubtitleSnapshot, SubtitleStream, subtitleKey } from '@project/common/subtitle-reader/subtitle-stream';
+import { AudioClip } from '@project/common/audio-clip';
+import { canMineWithAudio } from '@project/common/audio-transcode/mining-audio';
+import { usesConvertedAudio } from '@project/common/audio-transcode';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MutableRefObject } from 'react';
 
 import { isMobile } from 'react-device-detect';
 import { makeStyles } from '@mui/styles';
 import { useWindowSize } from '@project/common/app/hooks/use-window-size';
 import { PostMineAction, PlayMode, PostMinePlayback } from '@project/common';
+import type { ForceCaptureKind } from '@project/common/external-commands/commands';
 import type {
+    FileModel,
     SubtitleModel,
     AudioTrackModel,
     OffscreenDomCache,
@@ -39,15 +44,17 @@ import type {
 import {
     adjacentSubtitle,
     arrayEquals,
-    compareSubtitlesForDisplay,
+    copySubtitleText,
+    enabledSubtitlesInDisplayOrder,
+    seekWithNudge,
     surroundingSubtitles,
     mockSurroundingSubtitles,
-    seekWithNudge,
     surroundingSubtitlesAroundInterval,
     ensureStoragePersisted,
     subtitleTimestampWithDelay,
     errorMessageFromVideo,
     formatAsSignedMs,
+    imageSubtitleHtml,
     mapSubtitlesForDisplay,
     timeDurationDisplay,
 } from '@project/common/util';
@@ -67,23 +74,29 @@ import type {
 import { asbTrace } from '@project/common/util/log';
 import {
     HoveredToken,
+    mergeSubtitleAnnotations,
     renderRichTextOntoSubtitles,
     getAnnotationsHtml,
     ASB_SUBTITLE_INDEX_ATTRIBUTE,
     ASB_PLAYBACK_PAUSED_CLASS,
+    ASB_TOKEN_CONTAINER_CLASS,
 } from '@project/common/annotations';
 import type { TokenJumpMatch } from '@project/common/annotations/token-navigation';
-import Clock from '@project/common/playback/timing/clock';
+import Clock from '@project/common/playback/media/clock';
 
-import VideoFrameTimingDriver from '@project/common/playback/timing/video-frame-timing-driver';
+import VideoFrameTimingDriver from '@project/common/playback/media/video-frame-timing-driver';
 import Controls from '@project/common/app/components/Controls';
 import type { Point } from '@project/common/app/components/Controls';
 
 import PlayerChannel from '@project/common/app/services/player-channel';
 import type ChromeExtension from '@project/common/app/services/chrome-extension';
-import Alert from '@project/common/app/components/Alert';
+import Alert, { AlertStack } from '@project/common/app/components/Alert';
+import MuiAlert from '@mui/material/Alert';
 import type { AlertNotification } from '@project/common/app/components/Alert';
-
+import { useStreamingAudio } from '@project/common/app/hooks/use-streaming-audio';
+import { useVideoLoadNotifications } from '@project/common/app/hooks/use-video-load-notifications';
+import type { AudioSeekableRange } from '@project/common/audio-transcode/streaming-audio';
+import type { TranscodedAudioPayload } from '@project/common/src/message';
 import Button from '@mui/material/Button';
 import { useSubtitleDomCache } from '@project/common/app/hooks/use-subtitle-dom-cache';
 import { useAppKeyBinder } from '@project/common/app/hooks/use-app-key-binder';
@@ -98,7 +111,7 @@ import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { usePlaybackPreferences } from '@project/common/app/hooks/use-playback-preferences';
 import type { MiningContext } from '@project/common/app/services/mining-context';
-import useSnackbar from '@project/common/hooks/use-snackbar';
+import { useResumePlaybackSnackbar } from '@project/common/app/hooks/use-resume-playback-snackbar';
 import { useStableDictionaryTracks, useSubtitleStyles } from '@project/common/app/hooks/use-subtitle-styles';
 import { useTokenSelection } from '@project/common/app/hooks/use-token-selection';
 import { useFullscreen } from '@project/common/app/hooks/use-fullscreen';
@@ -194,7 +207,6 @@ function notifyReady(
 
 const showingSubtitleHtml = (
     subtitle: IndexedSubtitleModel,
-    videoRef: MutableRefObject<ExperimentalHTMLVideoElement | undefined>,
     subtitleStyles: string,
     subtitleClasses: string,
     imageBasedSubtitleScaleFactor: number,
@@ -202,20 +214,11 @@ const showingSubtitleHtml = (
     adaptiveWordVisibilityEnabled: boolean
 ) => {
     if (subtitle.textImage) {
-        const imageScale =
-            (imageBasedSubtitleScaleFactor * (videoRef.current?.width ?? window.screen.availWidth)) /
-            subtitle.textImage.screen.width;
-        const width = imageScale * subtitle.textImage.image.width;
-        return `
-<div style="max-width:${width}px;margin:auto;">
-<img
-    style="width:100%;"
-    alt="subtitle"
-    src="${subtitle.textImage.dataUrl}"
-    class="${subtitleClasses}"
-/>
-</div>
-`;
+        return imageSubtitleHtml(subtitle.textImage, {
+            scale: imageBasedSubtitleScaleFactor,
+            track: subtitle.track,
+            className: subtitleClasses,
+        });
     }
     const allSubtitleClasses = subtitleClasses ? `${subtitleClasses} asbplayer-subtitles` : 'asbplayer-subtitles';
     const rendered = renderRichTextOntoSubtitles([subtitle], 'video', dictionaryTracks, {
@@ -247,6 +250,17 @@ const CachedShowingSubtitle = React.memo(function CachedShowingSubtitle({
     onMouseOver,
     onMouseOut,
 }: CachedShowingSubtitleProps) {
+    const currentSubtitle = useRef(subtitle);
+    currentSubtitle.current = subtitle;
+    const key = subtitleKey(subtitle);
+    const attach = useCallback(
+        (element: HTMLDivElement | null) => {
+            if (!element) return;
+            while (element.firstChild) domCache.return(element.lastChild! as HTMLElement);
+            element.appendChild(domCache.get(key, () => renderHtml(currentSubtitle.current)));
+        },
+        [domCache, key, renderHtml]
+    );
     return (
         <div
             className={className ? className : ''}
@@ -254,17 +268,7 @@ const CachedShowingSubtitle = React.memo(function CachedShowingSubtitle({
             style={visible ? { pointerEvents: 'auto' } : { visibility: 'hidden', pointerEvents: 'none' }}
             onMouseOver={onMouseOver}
             onMouseOut={onMouseOut}
-            ref={(ref) => {
-                if (!ref) {
-                    return;
-                }
-
-                while (ref.firstChild) {
-                    domCache.return(ref.lastChild! as HTMLElement);
-                }
-
-                ref.appendChild(domCache.get(String(subtitle.index), () => renderHtml(subtitle)));
-            }}
+            ref={attach}
         />
     );
 });
@@ -332,6 +336,7 @@ interface Props {
     onAnkiDialogRequest: (
         videoFileUrl: string,
         videoFileName: string,
+        transcodedAudio: FileModel['transcodedAudio'],
         selectedAudioTrack: string | undefined,
         playbackRate: number,
         subtitle: SubtitleModel,
@@ -404,6 +409,23 @@ export default function VideoPlayer({
     const profileRef = useRef(profile);
     const hiddenVideoRef = useRef<HTMLVideoElement | null>(null); // seek preview thumbnail
     const [hiddenVideoReady, setHiddenVideoReady] = useState(false);
+    const [convertedAudio, setConvertedAudio] = useState<TranscodedAudioPayload>({
+        required: false,
+        state: 'idle',
+    });
+    const convertedAudioInUse = usesConvertedAudio(convertedAudio.state);
+    const convertedAudioRef = useRef(convertedAudio);
+    convertedAudioRef.current = convertedAudio;
+    const videoLoadNotifications = useVideoLoadNotifications({
+        video,
+        source: videoFile,
+        conversion: convertedAudio,
+    });
+    const [audioSeekableRange, setAudioSeekableRange] = useState<AudioSeekableRange>();
+    const [externalAudio, setExternalAudio] = useState<HTMLAudioElement | null>(null);
+    const externalAudioRefCallback = useCallback((element: HTMLAudioElement | null) => {
+        setExternalAudio(element);
+    }, []);
     const [windowWidth, windowHeight] = useWindowSize(true);
     if (videoRef.current) {
         videoRef.current.width = windowWidth;
@@ -413,6 +435,36 @@ export default function VideoPlayer({
         asbTrace('playback/video-player', 'Creating player channel');
         return new PlayerChannel(channel);
     }, [channel]);
+    const audioFile = useStreamingAudio({
+        conversion: convertedAudio,
+        video,
+        onBuffered: (range) => {
+            setAudioSeekableRange(range);
+            playerChannel.audioBuffered(range);
+        },
+        onError: (conversionId) => playerChannel.audioConversionFailed(conversionId),
+    });
+    const externalAudioState = {
+        element: externalAudio,
+        source: audioFile,
+        active: convertedAudioInUse,
+        streaming: convertedAudio.state === 'transcoding' || convertedAudio.state === 'pending',
+        onError: () => {
+            if (convertedAudio.conversionId !== undefined) {
+                playerChannel.audioConversionFailed(convertedAudio.conversionId);
+            }
+        },
+    };
+    const externalAudioStateRef = useRef(externalAudioState);
+    externalAudioStateRef.current = externalAudioState;
+    useEffect(() => {
+        if (!video) return;
+        asbTrace('playback/video-player', 'Playback environment', {
+            userAgent: navigator.userAgent,
+            standalone: (navigator as Navigator & { standalone?: boolean }).standalone,
+            inFrame: window !== window.top,
+        });
+    }, [video]);
     const [playerChannelSubscribed, setPlayerChannelSubscribed] = useState<boolean>(false);
     const { fullscreen, requestFullscreen } = useFullscreen();
     const playing = () => !videoRef.current?.paused || false;
@@ -431,6 +483,7 @@ export default function VideoPlayer({
     const [selectedAudioTrack, setSelectedAudioTrack] = useState<string>();
     const [wasPlayingOnAnkiDialogRequest, setWasPlayingOnAnkiDialogRequest] = useState<boolean>(false);
     const [subtitles, setSubtitles] = useState<IndexedSubtitleModel[]>([]);
+    const subtitleStream = useRef(new SubtitleStream());
     const subtitlesRef = useRef(subtitles);
     const annotationSubtitlesRef = useRef<IndexedSubtitleModel[] | undefined>(undefined);
     subtitlesRef.current = subtitles;
@@ -488,9 +541,15 @@ export default function VideoPlayer({
     });
     const [alertDisableAutoHide, setAlertDisableAutoHide] = useState<boolean>(false);
     const [pendingPlaybackPosition, setPendingPlaybackPosition] = useState<number>();
-    const resumePlaybackSnackbar = useSnackbar({
-        open: pendingPlaybackPosition !== undefined,
-        onClose: () => playbackEngineRef.current?.dismissPlaybackPosition(),
+    const [resumeSubtitlesReady, setResumeSubtitlesReady] = useState(true);
+    const [resumeBlocked, setResumeBlocked] = useState(false);
+    const resumePlaybackSnackbar = useResumePlaybackSnackbar({
+        position: pendingPlaybackPosition,
+        source: videoFile,
+        conversion: convertedAudio,
+        subtitlesReady: resumeSubtitlesReady,
+        blocked: resumeBlocked,
+        onDismiss: () => playbackEngineRef.current?.dismissPlaybackPosition(),
     });
     const [lastMinedRecord, setLastMinedRecord] = useState<MinedRecord>();
     const [trackCount, setTrackCount] = useState<number>(0);
@@ -500,10 +559,6 @@ export default function VideoPlayer({
     const handleBlurOverlayToggle = useCallback(() => setBlurOverlayVisible((v) => !v), []);
     const mobileOverlayRef = useRef<HTMLDivElement>(null);
     const bottomSubtitleContainerRef = useRef<HTMLDivElement>(null);
-    const domCacheRef = useRef<OffscreenDomCache | undefined>(undefined);
-    const updateSubtitleDomCacheRef = useRef<((subtitles: readonly IndexedSubtitleModel[]) => void) | undefined>(
-        undefined
-    );
     const thumbnailsRef = useRef<Map<number, string>>(new Map()); // cache thumbnails, in intervals of 5s
     const isGeneratingRef = useRef(false); // avoid subsequent calls to generate thumbnail while generating one
 
@@ -637,7 +692,7 @@ export default function VideoPlayer({
             setVideo(videoElement);
             clock.setTime(videoElement.currentTime * 1000, { paused: videoElement.paused });
 
-            if (videoElement.readyState === 4) {
+            if (videoElement.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) {
                 notifyReady(videoElement, playerChannel, setAudioTracks, setSelectedAudioTrack);
                 setVideoWidth(videoElement.videoWidth);
                 setVideoHeight(videoElement.videoHeight);
@@ -656,7 +711,7 @@ export default function VideoPlayer({
                     readyState: videoElement.readyState,
                     currentTimeMs: videoElement.currentTime * 1000,
                 });
-                playerChannel.readyState(4);
+                playerChannel.readyState(HTMLMediaElement.HAVE_ENOUGH_DATA);
                 clock.setTime(videoElement.currentTime * 1000, { paused: videoElement.paused });
             };
 
@@ -678,15 +733,10 @@ export default function VideoPlayer({
         if (offset === previousOffset) return;
 
         const shiftedSubtitles = subtitlesRef.current.map((s, i) => ({
-            text: s.text,
-            textImage: s.textImage,
+            ...s,
             start: s.originalStart + offset,
-            originalStart: s.originalStart,
             end: s.originalEnd + offset,
-            originalEnd: s.originalEnd,
-            track: s.track,
             index: i,
-            tokenization: s.tokenization,
         }));
         subtitlesRef.current = shiftedSubtitles;
         setSubtitles(shiftedSubtitles);
@@ -705,6 +755,7 @@ export default function VideoPlayer({
             appIntegration: extension.supportsAppIntegration,
             autoPauseCorrectionDisabled: false,
             subtitles: subtitlesRef.current,
+            sources: subtitleStream.current.sourceStates(),
             playbackModesDisabled: false,
             playbackModesSuppressed: false,
             playbackPositionKeys: videoFileNameRef.current ? [videoFileNameRef.current] : [],
@@ -714,6 +765,18 @@ export default function VideoPlayer({
                     playbackRate: () => video.playbackRate,
                     durationMs: () => video.duration * 1000,
                     currentTimeMs: () => video.currentTime * 1000,
+                    ready: () => video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA,
+                    preservesPitch: () => video.preservesPitch,
+                    volume: () => video.volume,
+                    muted: () => video.muted,
+                    subscribePlaybackRequests: (onRequest) => {
+                        const unbindPlay = playerChannel.onPlay(() => onRequest(false));
+                        const unbindPause = playerChannel.onPause(() => onRequest(true));
+                        return () => {
+                            unbindPlay();
+                            unbindPause();
+                        };
+                    },
                     hasVideoTrack: () =>
                         video.readyState >= HTMLMediaElement.HAVE_METADATA &&
                         video.videoWidth > 0 &&
@@ -764,8 +827,18 @@ export default function VideoPlayer({
                     clock.start();
                 },
                 seek: async (timestampMs) => {
-                    video.currentTime = timestampMs / 1000;
-                    clock.setTime(timestampMs, { paused: video.paused });
+                    const actualTimestampMs = seekWithNudge(video, timestampMs / 1000) * 1000;
+                    clock.setTime(actualTimestampMs, { paused: video.paused });
+                },
+                setMuted: (muted) => {
+                    if (video.muted !== muted) {
+                        asbTrace('playback/video-player', 'Changing original video muting', {
+                            from: video.muted,
+                            to: muted,
+                            conversionState: convertedAudioRef.current.state,
+                        });
+                    }
+                    video.muted = muted;
                 },
                 setPlaybackRate: (playbackRate) => {
                     if (video.playbackRate !== playbackRate) video.playbackRate = playbackRate;
@@ -777,7 +850,10 @@ export default function VideoPlayer({
                     playbackStateChangedRef.current(state);
                     playerChannel.playbackState(state);
                 },
-                playbackPositionChanged: setPendingPlaybackPosition,
+                playbackPositionChanged: (position, ready) => {
+                    setPendingPlaybackPosition(position);
+                    setResumeSubtitlesReady(ready);
+                },
                 saveSettings: (settings) => onSettingsChangedRef.current(settings),
                 settingChangeBlocked: (settingLocKey) => {
                     const notification = formatRecipeSettingLockedNotification(settingLocKey);
@@ -865,6 +941,7 @@ export default function VideoPlayer({
         });
 
         playbackEngineRef.current = playbackEngine;
+        playbackEngine.externalAudioChanged(externalAudioStateRef.current);
         asbTrace('playback/video-player', 'Binding video playback owner');
         playbackEngine.bind();
 
@@ -887,6 +964,10 @@ export default function VideoPlayer({
         updateSubtitlesWithOffset,
         video,
     ]);
+
+    useEffect(() => {
+        if (video) playbackEngineRef.current?.externalAudioChanged(externalAudioStateRef.current);
+    }, [audioFile, convertedAudio.state, convertedAudio.conversionId, externalAudio, playerChannel, video]);
 
     useEffect(() => {
         if (profileRef.current === profile) return;
@@ -924,48 +1005,38 @@ export default function VideoPlayer({
     useEffect(() => {
         const playbackEngine = playbackEngineRef.current;
         if (!playerChannelSubscribed || !playbackEngine) return;
-        playbackEngine.subtitlesChanged(subtitles, { timingChanged: subtitles !== annotationSubtitlesRef.current });
+        playbackEngine.subtitlesChanged(subtitles, {
+            timingChanged: subtitles !== annotationSubtitlesRef.current,
+            sources: subtitleStream.current.sourceStates(),
+        });
     }, [playerChannelSubscribed, subtitles, video]);
 
     useEffect(() => {
         asbTrace('playback/video-player', 'Subscribing to player channel');
-        playerChannel.onReady((duration, videoFileName) => {
+        playerChannel.onReady(({ duration, videoFileName, resumeBlocked }) => {
             asbTrace('playback/video-player', 'Received player-channel ready event', {
-                durationMs: duration * 1000,
+                durationMs: duration,
                 hasVideoFileName: videoFileName !== undefined,
             });
             setLengthMs(duration);
             setVideoFileName(videoFileName);
+            setResumeBlocked(resumeBlocked);
+            const isNewSource = videoFileNameRef.current !== videoFileName;
             videoFileNameRef.current = videoFileName;
-            playbackEngineRef.current?.playbackPositionKeysChanged(videoFileName ? [videoFileName] : [], {
-                isNewSource: true,
-            });
-        });
-
-        playerChannel.onPlay(() => {
-            void (async () => {
-                await videoRef.current?.play();
-                clock.start();
-            })();
-        });
-
-        playerChannel.onPause(() => {
-            videoRef.current?.pause();
-            clock.stop();
+            if (isNewSource) {
+                playbackEngineRef.current?.playbackPositionKeysChanged(videoFileName ? [videoFileName] : [], {
+                    isNewSource: true,
+                });
+            }
         });
 
         playerChannel.onCurrentTime((currentTime) => {
-            let actualCurrentTime = currentTime;
-
-            if (videoRef.current) {
-                actualCurrentTime = seekWithNudge(videoRef.current, currentTime);
+            void playbackEngineRef.current?.seek(currentTime * 1000).catch((error: unknown) => {
+                onErrorRef.current?.(String(error));
+            });
+            if (videoRef.current?.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) {
+                playerChannel.readyState(HTMLMediaElement.HAVE_ENOUGH_DATA);
             }
-
-            if (videoRef.current?.readyState === 4) {
-                playerChannel.readyState(4);
-            }
-
-            clock.setTime(actualCurrentTime * 1000, { paused: true });
         });
 
         playerChannel.onAudioTrackSelected((id) => {
@@ -974,16 +1045,54 @@ export default function VideoPlayer({
             playerChannel.audioTrackSelected(id);
         });
 
+        playerChannel.onTranscodedAudio((audio) => {
+            const previous = convertedAudioRef.current;
+            if (
+                previous.required !== audio.required ||
+                previous.state !== audio.state ||
+                Boolean(previous.audio) !== Boolean(audio.audio)
+            ) {
+                asbTrace('playback/video-player', 'Received converted audio state', {
+                    required: audio.required,
+                    state: audio.state,
+                    codecName: audio.codecName,
+                    bytes: audio.audio?.size ?? 0,
+                });
+            }
+            // A mining command can arrive before React renders the latest encoded prefix.
+            convertedAudioRef.current = audio;
+            if (audio.state === 'pending') {
+                // The play command that closes the picker can arrive before React commits the new source.
+                playbackEngineRef.current?.externalAudioChanged({
+                    ...externalAudioStateRef.current,
+                    source: undefined,
+                    active: true,
+                    streaming: true,
+                });
+            }
+            setConvertedAudio(audio);
+        });
+
         playerChannel.onClose(() => {
             asbTrace('playback/video-player', 'Received player-channel close command');
             playerChannel.close();
             window.close();
         });
 
+        playerChannel.onSubtitleSource((update) => {
+            if (!subtitleStream.current.update(update)) return;
+            const snapshot = subtitleStream.current.snapshot();
+            const current = displaySubtitleSnapshot(snapshot, subtitlesRef.current, offsetRef.current);
+            subtitlesRef.current = current;
+            setSubtitles(current);
+            setTrackCount(snapshot.tracks.reduce((count, track) => Math.max(count, track.track + 1), 0));
+        });
+
         playerChannel.onSubtitles((subtitles) => {
             asbTrace('playback/video-player', 'Received subtitles from player channel', {
                 subtitleCount: subtitles.length,
             });
+            subtitleStream.current.replace(subtitles, []);
             const offset = playbackEngineRef.current?.lastSubtitleOffset ?? 0;
             const videoSubtitles = subtitles.map((s, i) => ({
                 ...s,
@@ -1009,32 +1118,8 @@ export default function VideoPlayer({
             asbTrace('playback/video-player', 'Received subtitle update from player channel', {
                 subtitleCount: updatedSubtitles.length,
             });
-            updateSubtitleDomCacheRef.current?.(updatedSubtitles);
-
-            const updatedByIndex = new Map(updatedSubtitles.map((s) => [s.index, s] as const));
-            if (showSubtitlesRef.current.some((s) => updatedByIndex.has(s.index))) {
-                setShowSubtitles((prevShowSubtitles) =>
-                    prevShowSubtitles.map((showSubtitle) => {
-                        const updatedShowSubtitle = updatedByIndex.get(showSubtitle.index);
-                        if (!updatedShowSubtitle) return showSubtitle;
-                        return {
-                            ...showSubtitle,
-                            text: updatedShowSubtitle.text,
-                            tokenization: updatedShowSubtitle.tokenization,
-                        };
-                    })
-                );
-            }
-
-            if (!subtitlesRef.current.length) return;
-            const allSubtitles = subtitlesRef.current.slice();
-            for (const s of updatedSubtitles) {
-                allSubtitles[s.index] = {
-                    ...allSubtitles[s.index],
-                    text: s.text,
-                    tokenization: s.tokenization,
-                };
-            }
+            setShowSubtitles((previous) => mergeSubtitleAnnotations(previous, updatedSubtitles));
+            const allSubtitles = mergeSubtitleAnnotations(subtitlesRef.current, updatedSubtitles);
             subtitlesRef.current = allSubtitles;
             annotationSubtitlesRef.current = allSubtitles;
             setSubtitles(allSubtitles);
@@ -1068,6 +1153,7 @@ export default function VideoPlayer({
         window.addEventListener('pagehide', handlePageHide);
 
         setPlayerChannelSubscribed(true);
+        playerChannel.requestTranscodedAudio(); // Initial conversion updates can precede this frame's listener, even before video metadata exists.
         playerChannel.playModes(playbackEngineRef.current?.playbackModes ?? new Set([PlayMode.normal]));
         asbTrace('playback/video-player', 'Player channel subscribed');
         return () => {
@@ -1242,14 +1328,10 @@ export default function VideoPlayer({
     const updateShowingSubtitles = useCallback(
         (showingSubtitleIndexes: readonly number[], invisibleSubtitleIndexes: readonly number[]) => {
             const subtitlesForIndexes = (indexes: readonly number[]) =>
-                indexes
-                    .map((index) => subtitlesRef.current[index])
-                    .filter(
-                        (subtitle): subtitle is IndexedSubtitleModel =>
-                            subtitle !== undefined && !disabledSubtitleTracksRef.current[subtitle.track]
-                    )
-                    .slice()
-                    .sort(compareSubtitlesForDisplay);
+                enabledSubtitlesInDisplayOrder(
+                    indexes.map((index) => subtitlesRef.current[index]).filter((subtitle) => subtitle !== undefined),
+                    disabledSubtitleTracksRef.current
+                );
             const showingSubtitles = subtitlesForIndexes(showingSubtitleIndexes);
             const nextInvisibleSubtitles = subtitlesForIndexes(invisibleSubtitleIndexes);
             const showingChanged = !arrayEquals(showingSubtitles, showSubtitlesRef.current);
@@ -1558,7 +1640,7 @@ export default function VideoPlayer({
     }, [subtitles, calculateSurroundingSubtitles, lengthMs, clock]);
 
     const mineSubtitle = useCallback(
-        (
+        async (
             postMineAction: PostMineAction,
             videoFileUrl: string,
             videoFileName: string,
@@ -1567,21 +1649,45 @@ export default function VideoPlayer({
             subtitle: SubtitleModel,
             surroundingSubtitles: SubtitleModel[],
             cardTextFieldValues: CardTextFieldValues,
-            timestamp: number
+            timestamp: number,
+            cardId?: string,
+            forceCapture?: ForceCaptureKind[]
         ) => {
-            switch (postMineAction) {
-                case PostMineAction.showAnkiDialog:
-                    playerChannel.copy(
-                        subtitle,
-                        surroundingSubtitles,
-                        cardTextFieldValues,
-                        videoFileName ?? '',
-                        timestamp,
-                        PostMineAction.none
-                    );
+            try {
+                const miningAudio = convertedAudioRef.current;
+                if (!(await canMineWithAudio(miningAudio, subtitle.end))) {
+                    setAlert({
+                        open: true,
+                        notifications: [
+                            { message: { locKey: 'info.audioNotReadyForMining', replacements: {} }, severity: 'info' },
+                        ],
+                    });
+                    return;
+                }
+                const showAnkiDialog = postMineAction === PostMineAction.showAnkiDialog;
+                if (showAnkiDialog) {
+                    const wasPlaying = playing();
+                    if (wasPlaying) playerChannel.pause();
+                    setWasPlayingOnAnkiDialogRequest(wasPlaying);
+                }
+                playerChannel.copy(
+                    subtitle,
+                    surroundingSubtitles,
+                    cardTextFieldValues,
+                    videoFileName ?? '',
+                    timestamp,
+                    showAnkiDialog ? PostMineAction.none : postMineAction,
+                    cardId,
+                    forceCapture
+                );
+                if (showAnkiDialog) {
                     onAnkiDialogRequest(
                         videoFileUrl,
                         videoFileName ?? '',
+                        AudioClip.createTranscodedAudioSource({
+                            ...miningAudio,
+                            complete: miningAudio.state === 'ready',
+                        }),
                         selectedAudioTrack,
                         playbackRate,
                         subtitle,
@@ -1589,34 +1695,19 @@ export default function VideoPlayer({
                         cardTextFieldValues,
                         timestamp
                     );
-
-                    if (playing()) {
-                        playerChannel.pause();
-                        setWasPlayingOnAnkiDialogRequest(true);
-                    } else {
-                        setWasPlayingOnAnkiDialogRequest(false);
-                    }
-                    break;
-                default:
-                    playerChannel.copy(
-                        subtitle,
-                        surroundingSubtitles,
-                        cardTextFieldValues,
-                        videoFileName ?? '',
-                        timestamp,
-                        postMineAction
-                    );
+                }
+                setLastMinedRecord({
+                    videoFileUrl,
+                    videoFileName: videoFileName ?? '',
+                    selectedAudioTrack,
+                    playbackRate,
+                    subtitle,
+                    surroundingSubtitles,
+                    timestamp,
+                });
+            } catch (error) {
+                onErrorRef.current?.(String(error));
             }
-
-            setLastMinedRecord({
-                videoFileUrl,
-                videoFileName: videoFileName ?? '',
-                selectedAudioTrack,
-                playbackRate,
-                subtitle,
-                surroundingSubtitles,
-                timestamp,
-            });
         },
         [onAnkiDialogRequest, playerChannel]
     );
@@ -1626,7 +1717,9 @@ export default function VideoPlayer({
             postMineAction: PostMineAction,
             subtitle?: SubtitleModel,
             surroundingSubtitles?: SubtitleModel[],
-            cardTextFieldValues?: CardTextFieldValues
+            cardTextFieldValues?: CardTextFieldValues,
+            cardId?: string,
+            forceCapture?: ForceCaptureKind[]
         ) => {
             const video = videoRef.current;
 
@@ -1653,7 +1746,7 @@ export default function VideoPlayer({
                 mediaTimestamp = subtitleTimestampWithDelay(subtitle, settings.streamingScreenshotDelay);
             }
 
-            mineSubtitle(
+            void mineSubtitle(
                 postMineAction,
                 videoFile,
                 videoFileName ?? '',
@@ -1662,7 +1755,9 @@ export default function VideoPlayer({
                 subtitle,
                 surroundingSubtitles,
                 cardTextFieldValues ?? {},
-                mediaTimestamp
+                mediaTimestamp,
+                cardId,
+                forceCapture
             );
         },
         [
@@ -1678,7 +1773,12 @@ export default function VideoPlayer({
     );
 
     const toggleSelectMiningInterval = useCallback(
-        (postMineAction: PostMineAction, cardTextFieldValues?: CardTextFieldValues) => {
+        (
+            postMineAction: PostMineAction,
+            cardTextFieldValues?: CardTextFieldValues,
+            cardId?: string,
+            forceCapture?: ForceCaptureKind[]
+        ) => {
             if (mineIntervalStartTimestamp === undefined) {
                 setMineIntervalStartTimestamp(clock.time({ maxMs: lengthMs }));
 
@@ -1737,7 +1837,7 @@ export default function VideoPlayer({
                         surroundingSubtitles = calculated.surroundingSubtitles ?? [];
                     }
 
-                    mineSubtitle(
+                    void mineSubtitle(
                         postMineAction,
                         videoFile,
                         videoFileName ?? '',
@@ -1746,7 +1846,9 @@ export default function VideoPlayer({
                         currentSubtitle,
                         surroundingSubtitles,
                         cardTextFieldValues ?? {},
-                        mineIntervalStartTimestamp
+                        mineIntervalStartTimestamp,
+                        cardId,
+                        forceCapture
                     );
                 }
 
@@ -1773,10 +1875,12 @@ export default function VideoPlayer({
             postMineAction: PostMineAction,
             subtitle?: SubtitleModel,
             surroundingSubtitles?: SubtitleModel[],
-            cardTextFieldValues?: CardTextFieldValues
+            cardTextFieldValues?: CardTextFieldValues,
+            cardId?: string,
+            forceCapture?: ForceCaptureKind[]
         ) => {
             if (!subtitle && !surroundingSubtitles && subtitles.length === 0) {
-                toggleSelectMiningInterval(postMineAction, cardTextFieldValues);
+                toggleSelectMiningInterval(postMineAction, cardTextFieldValues, cardId, forceCapture);
             } else {
                 if (mineIntervalStartTimestamp !== undefined) {
                     // Edge case: user started manually recording but are now using an "automatic" mining shortcut
@@ -1786,7 +1890,14 @@ export default function VideoPlayer({
                     setMineIntervalStartTimestamp(undefined);
                 }
 
-                mineCurrentSubtitle(postMineAction, subtitle, surroundingSubtitles, cardTextFieldValues);
+                mineCurrentSubtitle(
+                    postMineAction,
+                    subtitle,
+                    surroundingSubtitles,
+                    cardTextFieldValues,
+                    cardId,
+                    forceCapture
+                );
             }
         },
         [mineCurrentSubtitle, toggleSelectMiningInterval, mineIntervalStartTimestamp, subtitles]
@@ -1856,7 +1967,7 @@ export default function VideoPlayer({
                     onAnkiDialogRewind();
                 } else if (lastMinedRecord) {
                     const currentTimestamp = clock.time({ maxMs: lengthMs });
-                    mineSubtitle(
+                    void mineSubtitle(
                         PostMineAction.showAnkiDialog,
                         lastMinedRecord.videoFileUrl,
                         lastMinedRecord.videoFileName,
@@ -1882,6 +1993,13 @@ export default function VideoPlayer({
             () => false
         );
     }, [keyBinder, toggleSelectMiningInterval]);
+
+    useEffect(() => {
+        return keyBinder.bindCopyCurrentSubtitle(
+            () => copySubtitleText(showSubtitlesRef.current),
+            () => ankiDialogOpen
+        );
+    }, [keyBinder, ankiDialogOpen]);
 
     useEffect(() => {
         return keyBinder.bindCopy(
@@ -2101,7 +2219,6 @@ export default function VideoPlayer({
         (subtitle: IndexedSubtitleModel) =>
             showingSubtitleHtml(
                 subtitle,
-                videoRef,
                 trackStyles[subtitle.track]?.styleString ?? trackStyles[0]?.styleString ?? '',
                 trackStyles[subtitle.track]?.classes ?? trackStyles[0]?.classes ?? '',
                 subtitleSettings.imageBasedSubtitleScaleFactor,
@@ -2116,10 +2233,7 @@ export default function VideoPlayer({
         ]
     );
 
-    const { getSubtitleDomCache, updateSubtitleDomCache } = useSubtitleDomCache(subtitles, getSubtitleHtml);
-
-    domCacheRef.current = getSubtitleDomCache();
-    updateSubtitleDomCacheRef.current = updateSubtitleDomCache;
+    const subtitleDomCache = useSubtitleDomCache(subtitles, getSubtitleHtml);
 
     const handleSwipe = useCallback(
         (direction: Direction) => {
@@ -2239,10 +2353,10 @@ export default function VideoPlayer({
 
     const elementForSubtitle = (subtitle: IndexedSubtitleModel, visible: boolean) => (
         <CachedShowingSubtitle
-            key={subtitle.index}
+            key={subtitleKey(subtitle)}
             subtitle={subtitle}
             visible={visible}
-            domCache={domCacheRef.current ?? getSubtitleDomCache()}
+            domCache={subtitleDomCache}
             renderHtml={getSubtitleHtml}
             onMouseOver={handleSubtitleMouseOver}
             onMouseOut={handleSubtitleMouseOut}
@@ -2288,6 +2402,16 @@ export default function VideoPlayer({
     };
     const baseBottomSubtitleOffset = !playing() && isMobile ? overlayContainerHeight : 0;
     const alertAnchor = subtitleAlignments[0] === 'top' ? 'bottom' : 'top';
+    const playbackAlert = (
+        <Alert
+            inline
+            open={alert.open}
+            disableAutoHide={alertDisableAutoHide}
+            onClose={handleAlertClosed}
+            notifications={alert.notifications}
+            useAppLogo={false}
+        />
+    );
     const resumePlaybackPrompt = useMemo(
         () => (
             <>
@@ -2314,32 +2438,43 @@ export default function VideoPlayer({
     return (
         <div
             ref={containerRef}
+            style={
+                {
+                    '--asb-video-width': `${windowWidth}px`,
+                } as React.CSSProperties
+            }
             onMouseMove={handleMouseMove}
             onMouseLeave={handleMouseLeave}
-            className={`${classes.root} asbplayer-token-container`}
+            className={`${classes.root} ${ASB_TOKEN_CONTAINER_CLASS}`}
             tabIndex={-1}
         >
-            <Alert
-                open={resumePlaybackSnackbar.open}
-                onClose={resumePlaybackSnackbar.close}
-                onMouseEnter={resumePlaybackSnackbar.onMouseEnter}
-                onMouseLeave={resumePlaybackSnackbar.onMouseLeave}
-                autoHideDuration={0}
-                disableAutoHide={true}
-                useAppLogo={false}
-                severity="info"
-                anchor="bottom"
-            >
-                {resumePlaybackPrompt}
-            </Alert>
-            <Alert
-                open={alert.open}
-                disableAutoHide={alertDisableAutoHide}
-                onClose={handleAlertClosed}
-                notifications={alert.notifications}
-                anchor={alertAnchor}
-                useAppLogo={false}
-            />
+            <AlertStack anchor="bottom">
+                <Alert
+                    inline
+                    open={resumePlaybackSnackbar.open}
+                    onClose={resumePlaybackSnackbar.close}
+                    onMouseEnter={resumePlaybackSnackbar.onMouseEnter}
+                    onMouseLeave={resumePlaybackSnackbar.onMouseLeave}
+                    autoHideDuration={0}
+                    disableAutoHide={true}
+                    useAppLogo={false}
+                    severity="info"
+                >
+                    {resumePlaybackPrompt}
+                </Alert>
+                {alertAnchor === 'bottom' && playbackAlert}
+            </AlertStack>
+            <AlertStack anchor="top">
+                {alertAnchor === 'top' && playbackAlert}
+                {videoLoadNotifications.conversion && (
+                    <MuiAlert severity="info">
+                        {t('info.audioConversionStarted', {
+                            codec: convertedAudio.codecName,
+                        })}
+                    </MuiAlert>
+                )}
+                {videoLoadNotifications.loading && <MuiAlert severity="info">{t('info.videoLoadingDelayed')}</MuiAlert>}
+            </AlertStack>
             <MobileVideoOverlay
                 ref={mobileOverlayRef}
                 model={mobileOverlayModel()}
@@ -2369,6 +2504,8 @@ export default function VideoPlayer({
                 src={videoFile}
                 onMouseOver={handleVideoMouseOver}
             />
+            {/* this audio replaces the video's own audio track when the browser can't decode it */}
+            {convertedAudioInUse && <audio preload="auto" style={{ display: 'none' }} ref={externalAudioRefCallback} />}
             {/* Optional blur mask overlay; constrained to the video bounds within the player container */}
             {blurOverlayVisible && <BlurOverlay anchorRef={containerRef} containerRef={videoRef} />}
             {/* this video is for getting the seek preview below */}
@@ -2414,7 +2551,8 @@ export default function VideoPlayer({
                 mousePositionRef={mousePositionRef}
                 clock={clock}
                 length={lengthMs}
-                audioTracks={audioTracks}
+                bufferedMs={convertedAudio.state === 'transcoding' ? (audioSeekableRange?.end ?? 0) : undefined}
+                audioTracks={convertedAudio.required ? undefined : audioTracks}
                 selectedAudioTrack={selectedAudioTrack}
                 subtitlesToggle={subtitles && subtitles.length > 0}
                 subtitlesEnabled={displaySubtitles}

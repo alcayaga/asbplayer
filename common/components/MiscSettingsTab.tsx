@@ -1,6 +1,7 @@
-import project from '@project/common/project';
+import { docsUrl } from '@project/common/util/project';
 import { asbError } from '@project/common/util/log';
 import type { LogProvider } from '@project/common/util/log';
+import Alert from '@mui/material/Alert';
 import FormControl from '@mui/material/FormControl';
 import FormLabel from '@mui/material/FormLabel';
 import MenuItem from '@mui/material/MenuItem';
@@ -26,7 +27,7 @@ import { exportSettings, mergeImportedSettings, validateSettings } from '@projec
 import { useTranslation } from 'react-i18next';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SubtitleHtml } from '@project/common';
-import { WebSocketClient } from '@project/common/web-socket-client';
+import { WebSocketClient } from '@project/common/external-commands';
 import InputAdornment from '@mui/material/InputAdornment';
 import IconButton from '@mui/material/IconButton';
 import RefreshIcon from '@mui/icons-material/Refresh';
@@ -119,7 +120,8 @@ const MiscSettingTab: React.FC<Props> = ({
         }
 
         let cancelled = false;
-        const client = new WebSocketClient();
+        // Connectivity check only: never answer commands, so it cannot preempt a real client.
+        const client = new WebSocketClient(undefined, { commands: [] });
         client
             .bind(webSocketServerUrl)
             .then(() => client.ping())
@@ -155,19 +157,28 @@ const MiscSettingTab: React.FC<Props> = ({
     }
 
     const settingsFileInputRef = useRef<HTMLInputElement>(null);
+    const [importError, setImportError] = useState<string | undefined>();
     const handleSettingsFileInputChange = useCallback(async () => {
+        const input = settingsFileInputRef.current;
+        const file = input?.files?.[0];
+
         try {
-            const file = settingsFileInputRef.current?.files?.[0];
+            setImportError(undefined);
 
             if (file === undefined) {
                 return;
             }
 
             const importedSettings = JSON.parse(await file.text());
-            const validatedSettings = validateSettings(mergeImportedSettings(importedSettings, settings));
+            const validatedSettings = validateSettings(mergeImportedSettings(importedSettings, settings), settings);
             onSettingsChanged(validatedSettings);
         } catch (e) {
             asbError('settings/import', e);
+            setImportError(e instanceof Error ? e.message : String(e));
+        } finally {
+            if (input) {
+                input.value = '';
+            }
         }
     }, [onSettingsChanged, settings]);
 
@@ -199,6 +210,7 @@ const MiscSettingTab: React.FC<Props> = ({
                         {t('settings.logs')}
                     </NoWrapButton>
                 </ButtonGroup>
+                {importError && <Alert severity="error">{importError}</Alert>}
 
                 <SettingsSection>{t('settings.ui')}</SettingsSection>
                 <FormControl>
@@ -427,7 +439,7 @@ const MiscSettingTab: React.FC<Props> = ({
                                     <Tooltip title={t('settings.subtitleRegexFilterDocs')}>
                                         <IconButton
                                             component="a"
-                                            href={`${project.urls.docs}/docs/guides/subtitle-text-filtering`}
+                                            href={docsUrl(settings.language, 'docs/guides/subtitle-text-filtering')}
                                             target="_blank"
                                             rel="noreferrer"
                                             aria-label={t('settings.subtitleRegexFilterDocs')}

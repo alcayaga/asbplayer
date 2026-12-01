@@ -1,5 +1,7 @@
-import { asbError } from '@project/common/util/log';
 import type {
+    AudioConversionFailedFromVideoMessage,
+    SubtitleSourceMessage,
+    SubtitleSourceToVideoMessage,
     AlertMessage,
     AnkiSettingsToVideoMessage,
     AppBarToggleMessageToVideoMessage,
@@ -7,6 +9,9 @@ import type {
     AudioTrackModel,
     AudioTrackSelectedFromVideoMessage,
     AudioTrackSelectedToVideoMessage,
+    TranscodedAudioPayload,
+    TranscodedAudioToVideoMessage,
+    AudioBufferedFromVideoMessage,
     CardTextFieldValues,
     CopyMessage,
     CopyToVideoMessage,
@@ -40,7 +45,9 @@ import type {
     SaveTokenLocalToVideoMessage,
     IndexedSubtitleModel,
 } from '@project/common';
+import { asbError } from '@project/common/util/log';
 import { PlayMode, PostMineAction } from '@project/common';
+import type { ForceCaptureKind } from '@project/common/external-commands/commands';
 import type {
     AnkiSettings,
     ApplyStrategy,
@@ -56,7 +63,7 @@ export default class VideoChannel {
     private time: number;
     private paused: boolean;
     private latestPlaybackState?: PlaybackStateFromVideoMessage;
-    private isReady: boolean;
+    private _isReady: boolean;
     private readyCallbacks: ((paused: boolean) => void)[];
     private playCallbacks: ((echo: boolean) => void)[];
     private pauseCallbacks: ((echo: boolean) => void)[];
@@ -77,12 +84,14 @@ export default class VideoChannel {
         url: string | undefined,
         postMineAction: PostMineAction,
         id: string | undefined,
-        mediaTimestamp: number | undefined
+        mediaTimestamp: number | undefined,
+        forceCapture: ForceCaptureKind[] | undefined
     ) => void)[];
     private hideSubtitlePlayerToggleCallbacks: (() => void)[];
     private appBarToggleCallbacks: (() => void)[];
     private ankiDialogRequestCallbacks: (() => void)[];
     private toggleSubtitleTrackInListCallbacks: ((track: number) => void)[];
+    private subtitleSourceCallbacks: ((update: SubtitleSourceMessage['update']) => void)[] = [];
     private subtitlesUpdatedCallbacks: ((updatedSubtitles: readonly IndexedSubtitleModel[]) => void)[];
     private saveTokenLocalCallbacks: ((
         track: number,
@@ -101,6 +110,9 @@ export default class VideoChannel {
     oncanplay: ((ev: Event) => void) | null = null;
     onTokenSelectionFocus: (() => void) | null = null;
     audioTracks?: AudioTrackModel[];
+    private audioConversionFailedCallbacks: ((conversionId: number) => void)[] = [];
+    audioSeekableRange?: { readonly start: number; readonly end: number };
+    private latestTranscodedAudio?: TranscodedAudioToVideoMessage;
     selectedAudioTrack?: string;
     playModes: Set<PlayMode>;
     duration: number;
@@ -111,8 +123,8 @@ export default class VideoChannel {
         this.time = 0;
         this.paused = true;
         this.duration = 0;
-        this.isReady = false;
-        this.readyState = 0;
+        this._isReady = false;
+        this.readyState = HTMLMediaElement.HAVE_NOTHING;
         this._playbackRate = 1;
         this.playModes = new Set([PlayMode.normal]);
         this.selectedAudioTrack = undefined;
@@ -133,6 +145,7 @@ export default class VideoChannel {
         this.ankiDialogRequestCallbacks = [];
         this.toggleSubtitleTrackInListCallbacks = [];
         this.subtitlesUpdatedCallbacks = [];
+        this.subtitleSourceCallbacks = [];
         this.saveTokenLocalCallbacks = [];
         this.loadFilesCallbacks = [];
         this.loadSubtitlesCallbacks = [];
@@ -144,13 +157,12 @@ export default class VideoChannel {
             switch (event.data.command) {
                 case 'ready': {
                     const readyMessage = event.data as ReadyFromVideoMessage;
-
                     this.duration = readyMessage.duration;
                     this.paused = readyMessage.paused;
-                    this.isReady = true;
+                    this._isReady = true;
                     this.audioTracks = readyMessage.audioTracks;
                     this.selectedAudioTrack = readyMessage.selectedAudioTrack;
-                    this.readyState = 4;
+                    this.readyState = HTMLMediaElement.HAVE_ENOUGH_DATA;
                     this.time = readyMessage.currentTime;
                     this._playbackRate = readyMessage.playbackRate;
 
@@ -159,11 +171,24 @@ export default class VideoChannel {
                     }
                     break;
                 }
+                case 'audioConversionFailed': {
+                    const { conversionId } = event.data as AudioConversionFailedFromVideoMessage;
+                    for (const callback of this.audioConversionFailedCallbacks) callback(conversionId);
+                    break;
+                }
+                case 'requestTranscodedAudio': {
+                    if (this.latestTranscodedAudio) this.protocol.postMessage(this.latestTranscodedAudio);
+                    break;
+                }
+                case 'audioBuffered': {
+                    this.audioSeekableRange = (event.data as AudioBufferedFromVideoMessage).range;
+                    break;
+                }
                 case 'readyState': {
                     const readyStateMessage = event.data as ReadyStateFromVideoMessage;
 
                     this.readyState = readyStateMessage.value;
-                    if (this.readyState === 4) {
+                    if (this.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) {
                         this.oncanplay?.(new Event('canplay'));
                     }
                     break;
@@ -258,7 +283,8 @@ export default class VideoChannel {
                             copyMessage.url,
                             copyMessage.postMineAction ?? PostMineAction.none,
                             copyMessage.id,
-                            copyMessage.mediaTimestamp
+                            copyMessage.mediaTimestamp,
+                            copyMessage.forceCapture
                         );
                     }
                     break;
@@ -289,6 +315,11 @@ export default class VideoChannel {
                     for (const callback of this.toggleSubtitleTrackInListCallbacks) {
                         callback(toggleSubtitleTrackInListMessage.track);
                     }
+                    break;
+                }
+                case 'subtitleSource': {
+                    const { update } = event.data as SubtitleSourceMessage;
+                    for (const callback of this.subtitleSourceCallbacks) callback(update);
                     break;
                 }
                 case 'subtitlesUpdated': {
@@ -356,7 +387,7 @@ export default class VideoChannel {
 
     set currentTime(value: number) {
         this.time = value;
-        this.readyState = 3;
+        this.readyState = HTMLMediaElement.HAVE_FUTURE_DATA;
         const message: CurrentTimeToVideoMessage = { command: 'currentTime', value: this.time };
         this.protocol.postMessage(message);
     }
@@ -368,6 +399,11 @@ export default class VideoChannel {
     set playbackRate(playbackRate: number) {
         const message: PlaybackRateToVideoMessage = { command: 'playbackRate', value: playbackRate };
         this.protocol.postMessage(message);
+    }
+
+    /** Whether this channel has received its initial ready message and is still open. */
+    get isReady(): boolean {
+        return this._isReady;
     }
 
     onReady(callback: (paused: boolean) => void) {
@@ -439,7 +475,8 @@ export default class VideoChannel {
             url: string | undefined,
             postMineAction: PostMineAction,
             id: string | undefined,
-            mediaTimestamp: number | undefined
+            mediaTimestamp: number | undefined,
+            forceCapture: ForceCaptureKind[] | undefined
         ) => void
     ) {
         this.copyCallbacks.push(callback);
@@ -464,6 +501,20 @@ export default class VideoChannel {
     onToggleSubtitleTrackInList(callback: (track: number) => void) {
         this.toggleSubtitleTrackInListCallbacks.push(callback);
         return () => this._remove(callback, this.toggleSubtitleTrackInListCallbacks);
+    }
+
+    onSubtitleSource(callback: (update: SubtitleSourceMessage['update']) => void) {
+        this.subtitleSourceCallbacks.push(callback);
+        return () => this._remove(callback, this.subtitleSourceCallbacks);
+    }
+
+    requestSubtitleSource() {
+        this.protocol.postMessage({ command: 'requestSubtitleSource' });
+    }
+
+    subtitleSource(update: SubtitleSourceToVideoMessage['update']) {
+        const message: SubtitleSourceToVideoMessage = { command: 'subtitleSource', update };
+        this.protocol.postMessage(message);
     }
 
     onSubtitlesUpdated(callback: (updatedSubtitles: readonly IndexedSubtitleModel[]) => void) {
@@ -509,8 +560,8 @@ export default class VideoChannel {
         return () => this._remove(callback, this.cardExportedDialogCallbacks);
     }
 
-    ready(duration: number, videoFileName?: string) {
-        const message: ReadyToVideoMessage = { command: 'ready', duration, videoFileName };
+    ready({ duration, videoFileName, resumeBlocked }: Omit<ReadyToVideoMessage, 'command'>) {
+        const message: ReadyToVideoMessage = { command: 'ready', duration, videoFileName, resumeBlocked };
         this.protocol.postMessage(message);
     }
 
@@ -530,6 +581,17 @@ export default class VideoChannel {
 
     audioTrackSelected(id: string) {
         const message: AudioTrackSelectedToVideoMessage = { command: 'audioTrackSelected', id: id };
+        this.protocol.postMessage(message);
+    }
+
+    onAudioConversionFailed(callback: (conversionId: number) => void) {
+        this.audioConversionFailedCallbacks.push(callback);
+        return () => this._remove(callback, this.audioConversionFailedCallbacks);
+    }
+
+    transcodedAudio(payload: TranscodedAudioPayload) {
+        const message: TranscodedAudioToVideoMessage = { command: 'transcodedAudio', ...payload };
+        this.latestTranscodedAudio = message;
         this.protocol.postMessage(message);
     }
 
@@ -665,6 +727,7 @@ export default class VideoChannel {
             tags,
             preferMp3,
             alwaysUseSubtitleForSentence,
+            updateLastCardSentenceForSameSubtitle,
             updateLastCardForSameSubtitle,
             audioPaddingStart,
             audioPaddingEnd,
@@ -703,6 +766,7 @@ export default class VideoChannel {
                 tags,
                 preferMp3,
                 alwaysUseSubtitleForSentence,
+                updateLastCardSentenceForSameSubtitle,
                 updateLastCardForSameSubtitle,
                 audioPaddingStart,
                 audioPaddingEnd,
@@ -845,7 +909,9 @@ export default class VideoChannel {
         postMineAction: PostMineAction,
         subtitle?: SubtitleModel,
         surroundingSubtitles?: SubtitleModel[],
-        cardTextFieldValues?: CardTextFieldValues
+        cardTextFieldValues?: CardTextFieldValues,
+        cardId?: string,
+        forceCapture?: ForceCaptureKind[]
     ) {
         const message: CopyToVideoMessage = {
             command: 'copy',
@@ -853,6 +919,8 @@ export default class VideoChannel {
             subtitle,
             surroundingSubtitles,
             ...(cardTextFieldValues ?? {}),
+            id: cardId,
+            forceCapture,
         };
         this.protocol.postMessage(message);
     }
@@ -863,9 +931,14 @@ export default class VideoChannel {
     }
 
     close() {
+        this._isReady = false;
+        this.audioSeekableRange = undefined;
+        this.duration = 0;
         this.protocol.postMessage({ command: 'close' });
         this.protocol.close();
         this.readyCallbacks = [];
+        this.audioConversionFailedCallbacks = [];
+        this.latestTranscodedAudio = undefined;
         this.playCallbacks = [];
         this.pauseCallbacks = [];
         this.playbackStateCallbacks = [];
@@ -882,6 +955,7 @@ export default class VideoChannel {
         this.ankiDialogRequestCallbacks = [];
         this.toggleSubtitleTrackInListCallbacks = [];
         this.subtitlesUpdatedCallbacks = [];
+        this.subtitleSourceCallbacks = [];
         this.loadFilesCallbacks = [];
         this.playModesCallbacks = [];
         this.cardUpdatedDialogCallbacks = [];

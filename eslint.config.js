@@ -23,6 +23,7 @@ module.exports = [
         rules: {
             ...reactRecommended.rules,
             ...reactHooks.configs.recommended.rules,
+            curly: ['error', 'multi-line', 'consistent'],
             'react/jsx-uses-react': 'off',
             'react/react-in-jsx-scope': 'off',
             'react/prop-types': 'off',
@@ -37,6 +38,15 @@ module.exports = [
                 { object: 'console', property: 'trace', message: 'Use the asbplayer logging functions.' },
                 { object: 'console', property: 'assert', message: 'Use the asbplayer logging functions.' },
             ],
+            'no-restricted-syntax': [
+                'error',
+                {
+                    // Only docsUrl() may assemble docs URLs; it appends the user's language to the path.
+                    selector:
+                        "MemberExpression[property.name='docs'][object.property.name='urls'][object.object.name='project']",
+                    message: 'Use docsUrl(lang, path) from @project/common/util/project so the docs URL includes the user\'s language.',
+                },
+            ],
             'no-restricted-imports': [
                 'error',
                 {
@@ -44,6 +54,11 @@ module.exports = [
                         {
                             group: ['./*', '../*'],
                             message: 'Use @project imports instead of relative imports.',
+                        },
+                        {
+                            regex: '^@mui/(material|icons-material)$',
+                            message:
+                                'Import MUI exports from their deep path (e.g. @mui/material/Button) so bundlers can tree-shake.',
                         },
                     ],
                 },
@@ -83,6 +98,31 @@ module.exports = [
         },
     },
     {
+        // Test files may assert against the raw base URL when checking docsUrl output.
+        files: ['**/*.test.{js,mjs,cjs,jsx,mjsx,ts,tsx,mtsx}'],
+        rules: {
+            'no-restricted-syntax': 'off',
+        },
+    },
+    {
+        // docsUrl() itself is the only consumer allowed to assemble docs URLs from the raw base.
+        files: ['common/util/project.ts'],
+        rules: {
+            'no-restricted-syntax': 'off',
+        },
+    },
+    {
+        files: ['ffmpeg/scripts/**/*.{js,mjs}'],
+        rules: {
+            'no-restricted-imports': 'off',
+        },
+        languageOptions: {
+            globals: {
+                ...globals.node,
+            },
+        },
+    },
+    {
         files: ['**/*.{ts,tsx,mtsx}'],
         plugins: {
             '@typescript-eslint': tseslint.plugin,
@@ -113,8 +153,17 @@ module.exports = [
                     './common/tsconfig.eslint.json',
                     './client/tsconfig.eslint.json',
                     './extension/tsconfig.eslint.json',
+                    './ffmpeg/tsconfig.eslint.json',
                 ],
                 tsconfigRootDir: __dirname,
+            },
+        },
+    },
+    {
+        files: ['ffmpeg/src/**/*.{ts,tsx,mtsx}'],
+        languageOptions: {
+            parserOptions: {
+                project: ['./ffmpeg/tsconfig.eslint.json'],
             },
         },
     },

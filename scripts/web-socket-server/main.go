@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,19 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
+)
+
+const (
+	jsonRpcVersion        = "2.0"
+	jsonRpcProtocol       = "jsonrpc-2.0"
+	jsonRpcParseError     = -32700
+	jsonRpcInvalidRequest = -32600
+	jsonRpcMethodNotFound = -32601
+	jsonRpcInvalidParams  = -32602
+	jsonRpcInternalError  = -32603
+	jsonRpcRequestTimeout = -32000
+	jsonRpcNoClients      = -32001
+	jsonRpcNotApproved    = -32002
 )
 
 // gorilla/websocket allows only one concurrent writer per connection, so each client
@@ -26,8 +41,9 @@ var upgrader = websocket.Upgrader{
 
 type (
 	wsClient struct {
-		conn     *websocket.Conn
-		writeMux sync.Mutex
+		conn           *websocket.Conn
+		writeMux       sync.Mutex
+		jsonRpcCapable atomic.Bool
 	}
 	forwarder struct {
 		WebsocketClients map[*wsClient]bool
@@ -48,27 +64,67 @@ type (
 		Base64 string `json:"base64"`
 	}
 	asbplayerLoadSubtitlesRequest struct {
-		Files   []subtitleFile `json:"files"`
-		MediaId string         `json:"mediaId"`
+		Files   []subtitleFile `json:"files,omitempty"`
+		MediaId string         `json:"mediaId,omitempty"`
+	}
+	asbplayerMineSubtitleRequest struct {
+		Fields          map[string]string `json:"fields"`
+		PostMineAction  int               `json:"postMineAction"`
+		MediaId         *string           `json:"mediaId,omitempty"`
+		NoteId          *int64            `json:"noteId,omitempty"`
+		AsbplayerCardId *string           `json:"asbplayerCardId,omitempty"`
+		ForceCapture    []string          `json:"forceCapture,omitempty"`
 	}
 	asbplayerSeekRequest struct {
 		Timestamp float64 `json:"timestamp"`
-		MediaId   string  `json:"mediaId"`
+		MediaId   string  `json:"mediaId,omitempty"`
 	}
 	clientCommand struct {
-		Command   string                 `json:"command"`
-		MessageId string                 `json:"messageId"`
-		Body      map[string]interface{} `json:"body"`
+		Command   string `json:"command"`
+		MessageId string `json:"messageId"`
+		Body      any    `json:"body"`
 	}
 	clientResponse struct {
 		Command   string          `json:"command"`
 		MessageId string          `json:"messageId"`
 		Body      json.RawMessage `json:"body"`
+		Error     *rpcError       `json:"-"`
+	}
+	rpcError struct {
+		Code    int         `json:"code"`
+		Message string      `json:"message"`
+		Data    interface{} `json:"data,omitempty"`
+	}
+	jsonRpcOutgoing struct {
+		Jsonrpc string `json:"jsonrpc"`
+		Method  string `json:"method"`
+		Params  any    `json:"params"`
+		Id      string `json:"id,omitempty"`
+	}
+	jsonRpcIncoming struct {
+		Jsonrpc string          `json:"jsonrpc"`
+		Method  string          `json:"method"`
+		Id      json.RawMessage `json:"id"`
+		Params  json.RawMessage `json:"params"`
+		Result  json.RawMessage `json:"result"`
+		Error   *rpcError       `json:"error"`
+	}
+	jsonRpcErrorResponse struct {
+		Jsonrpc string      `json:"jsonrpc"`
+		Id      interface{} `json:"id"`
+		Error   *rpcError   `json:"error"`
+	}
+	clientInfoResult struct {
+		Protocols []string `json:"protocols"`
 	}
 	mineSubtitleResponseBody struct {
 		Published bool `json:"published"`
 	}
 )
+
+func (rpcError *rpcError) Error() string {
+	return fmt.Sprintf("%s (%d)", rpcError.Message, rpcError.Code)
+}
 
 func getenv(key string, fallback string) string {
 	if value, ok := os.LookupEnv(key); ok {
@@ -120,6 +176,7 @@ func (forwarder forwarder) handleWebsocketClient(c echo.Context) error {
 	defer conn.Close()
 	defer forwarder.removeClient(client)
 	forwarder.addClient(client)
+	go forwarder.probeJsonRpcSupport(client)
 
 	for {
 		_, msg, err := conn.ReadMessage()
@@ -131,51 +188,273 @@ func (forwarder forwarder) handleWebsocketClient(c echo.Context) error {
 
 		if string(msg) == "PING" {
 			client.send(websocket.TextMessage, []byte("PONG"))
-		} else {
-			response := clientResponse{}
-			if err := json.Unmarshal(msg, &response); err == nil {
-				forwarder.Broker.deliver(response)
-			}
+			continue
 		}
+
+		forwarder.handleFrame(client, msg)
 	}
 
 	return nil
 }
 
-func (forwarder forwarder) publishMessage(command clientCommand) error {
-	bytes, err := json.Marshal(command)
+// Asks the client for its protocol capabilities. A client that ignores the probe keeps receiving
+// legacy frames.
+func (forwarder forwarder) probeJsonRpcSupport(client *wsClient) {
+	probeId := uuid.NewString()
+	probe, err := json.Marshal(jsonRpcOutgoing{
+		Jsonrpc: jsonRpcVersion,
+		Method:  "client-info",
+		Params:  map[string]interface{}{},
+		Id:      probeId,
+	})
 
 	if err != nil {
-		return err
+		return
 	}
 
-	for _, client := range forwarder.clients() {
-		client.send(websocket.TextMessage, bytes)
-	}
+	request := forwarder.Broker.register(probeId)
 
-	return nil
-}
-
-func (forwarder forwarder) publishMessageAndAwaitResponse(command clientCommand) (clientResponse, bool) {
-	if len(forwarder.clients()) == 0 {
-		return clientResponse{}, false
-	}
-
-	request := forwarder.Broker.register(command.MessageId)
-
-	if err := forwarder.publishMessage(command); err != nil {
-		forwarder.Broker.cancel(command.MessageId, request)
-		return clientResponse{}, false
+	if err := client.send(websocket.TextMessage, probe); err != nil {
+		forwarder.Broker.cancel(probeId, request)
+		return
 	}
 
 	select {
 	case response, ok := <-request.result:
-		return response, ok
+		if !ok || response.Error != nil {
+			return
+		}
+
+		result := clientInfoResult{}
+
+		if json.Unmarshal(response.Body, &result) != nil {
+			return
+		}
+
+		for _, protocol := range result.Protocols {
+			if protocol == jsonRpcProtocol {
+				client.jsonRpcCapable.Store(true)
+				return
+			}
+		}
+	case <-time.After(forwarder.RequestTimeout):
+		forwarder.Broker.cancel(probeId, request)
+	}
+}
+
+// Routes a frame by its envelope: JSON-RPC frames are validated and dispatched, everything else
+// is a legacy response.
+func (forwarder forwarder) handleFrame(client *wsClient, msg []byte) {
+	if !json.Valid(msg) {
+		if client.jsonRpcCapable.Load() {
+			forwarder.sendJsonRpcError(client, nil, &rpcError{Code: jsonRpcParseError, Message: "Parse error"})
+		}
+
+		return
+	}
+
+	var object map[string]json.RawMessage
+
+	if err := json.Unmarshal(msg, &object); err != nil {
+		// Valid JSON but not an object: neither a JSON-RPC frame nor a legacy response.
+		if client.jsonRpcCapable.Load() {
+			forwarder.sendJsonRpcError(client, nil, &rpcError{Code: jsonRpcInvalidRequest, Message: "Invalid request"})
+		}
+
+		return
+	}
+
+	var version string
+
+	if err := json.Unmarshal(object["jsonrpc"], &version); err == nil && version == jsonRpcVersion {
+		forwarder.handleJsonRpcFrame(client, msg)
+		return
+	}
+
+	response := clientResponse{}
+	if err := json.Unmarshal(msg, &response); err == nil {
+		forwarder.Broker.deliver(response)
+	}
+}
+
+func (forwarder forwarder) handleJsonRpcFrame(client *wsClient, msg []byte) {
+	incoming := jsonRpcIncoming{}
+
+	if err := json.Unmarshal(msg, &incoming); err != nil || incoming.Jsonrpc != jsonRpcVersion {
+		forwarder.sendJsonRpcError(client, nil, &rpcError{Code: jsonRpcInvalidRequest, Message: "Invalid request"})
+		return
+	}
+
+	if incoming.Method != "" {
+		id, ok := stringJsonRpcId(incoming.Id)
+
+		if !ok && len(incoming.Id) > 0 {
+			// A non-string id cannot be echoed, so answer -32600 with a null id.
+			forwarder.sendJsonRpcError(client, nil, &rpcError{Code: jsonRpcInvalidRequest, Message: "Invalid request"})
+			return
+		}
+
+		if !ok {
+			// No id: a notification, which must never be answered.
+			return
+		}
+
+		forwarder.sendJsonRpcError(client, id, &rpcError{
+			Code:    jsonRpcMethodNotFound,
+			Message: "Method not found",
+		})
+		return
+	}
+
+	id, ok := stringJsonRpcId(incoming.Id)
+
+	if !ok {
+		return
+	}
+
+	var response clientResponse
+
+	switch {
+	case incoming.Error != nil:
+		response = clientResponse{MessageId: id, Error: incoming.Error}
+	case incoming.Result != nil:
+		response = clientResponse{MessageId: id, Body: incoming.Result}
+	default:
+		forwarder.sendJsonRpcError(client, id, &rpcError{Code: jsonRpcInvalidRequest, Message: "Invalid request"})
+		return
+	}
+
+	forwarder.Broker.deliver(response)
+}
+
+func stringJsonRpcId(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+
+	id := ""
+
+	if err := json.Unmarshal(raw, &id); err != nil {
+		return "", false
+	}
+
+	return id, true
+}
+
+func (forwarder forwarder) sendJsonRpcError(client *wsClient, id interface{}, rpcError *rpcError) {
+	response, err := json.Marshal(jsonRpcErrorResponse{Jsonrpc: jsonRpcVersion, Id: id, Error: rpcError})
+
+	if err != nil {
+		return
+	}
+
+	client.send(websocket.TextMessage, response)
+}
+
+func (forwarder forwarder) encodeCommand(client *wsClient, command clientCommand, notification bool) ([]byte, error) {
+	if !client.jsonRpcCapable.Load() {
+		return json.Marshal(command)
+	}
+
+	params := command.Body
+
+	if params == nil {
+		params = map[string]interface{}{}
+	}
+
+	frame := jsonRpcOutgoing{
+		Jsonrpc: jsonRpcVersion,
+		Method:  command.Command,
+		Params:  params,
+	}
+
+	if !notification {
+		frame.Id = command.MessageId
+	}
+
+	return json.Marshal(frame)
+}
+
+func (forwarder forwarder) publishCommand(command clientCommand, notification bool) (bool, error) {
+	var errs []error
+	var sentAtLeastOnce bool
+
+	for _, client := range forwarder.clients() {
+		bytes, err := forwarder.encodeCommand(client, command, notification)
+
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		err = client.send(websocket.TextMessage, bytes)
+		if err == nil {
+			sentAtLeastOnce = true
+		} else {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(errs) == 0 {
+		return sentAtLeastOnce, nil
+	}
+
+	return sentAtLeastOnce, errors.Join(errs...)
+}
+
+func (forwarder forwarder) publishMessage(command clientCommand) (bool, error) {
+	return forwarder.publishCommand(command, false)
+}
+
+func (forwarder forwarder) publishNotification(command clientCommand) (bool, error) {
+	return forwarder.publishCommand(command, true)
+}
+
+func (forwarder forwarder) publishMessageAndAwaitResponse(command clientCommand) (clientResponse, *rpcError) {
+	if len(forwarder.clients()) == 0 {
+		return clientResponse{}, &rpcError{Code: jsonRpcNoClients, Message: "No connected asbplayers"}
+	}
+
+	request := forwarder.Broker.register(command.MessageId)
+
+	if sent, err := forwarder.publishMessage(command); !sent {
+		forwarder.Broker.cancel(command.MessageId, request)
+		if err != nil {
+			return clientResponse{}, &rpcError{Code: jsonRpcInternalError, Message: "Internal error", Data: err.Error()}
+		}
+		return clientResponse{}, &rpcError{Code: jsonRpcNoClients, Message: "No clients"}
+	}
+
+	select {
+	case response, ok := <-request.result:
+		if !ok {
+			return clientResponse{}, &rpcError{Code: jsonRpcRequestTimeout, Message: "Request timeout"}
+		}
+
+		return response, response.Error
 	case <-time.After(forwarder.RequestTimeout):
 		forwarder.Broker.cancel(command.MessageId, request)
 		// A response may have landed just as the timeout fired.
 		response, ok := <-request.result
-		return response, ok
+
+		if !ok {
+			return clientResponse{}, &rpcError{Code: jsonRpcRequestTimeout, Message: "Request timeout"}
+		}
+
+		return response, response.Error
+	}
+}
+
+func httpStatusForRpcError(rpcError *rpcError) int {
+	switch rpcError.Code {
+	case jsonRpcNoClients, jsonRpcRequestTimeout:
+		return http.StatusServiceUnavailable
+	case jsonRpcInvalidRequest, jsonRpcParseError, jsonRpcInvalidParams:
+		return http.StatusBadRequest
+	case jsonRpcMethodNotFound:
+		return http.StatusNotImplemented
+	default:
+		return http.StatusInternalServerError
 	}
 }
 
@@ -253,32 +532,38 @@ func (forwarder forwarder) handlePostRequest(c echo.Context) error {
 		return err
 	}
 
-	command := clientCommand{Command: "mine-subtitle", MessageId: uuid.NewString(), Body: map[string]interface{}{
+	body := map[string]interface{}{
 		"fields":         request.Params["note"].(map[string]interface{})["fields"],
 		"postMineAction": forwarder.PostMineAction,
-	}}
+	}
+	command := clientCommand{Command: "mine-subtitle", MessageId: uuid.NewString(), Body: body}
 
 	if forwarder.PostMineAction == 2 {
 		ankiConnectResponse, responseErr := forwarder.forwardToAnkiConnect(buf, c, "POST")
 
 		if responseErr == nil {
 			if noteId, ok := extractNoteIdFromAnkiConnectResponse(ankiConnectResponse); ok {
-				command.Body["noteId"] = noteId
+				body["noteId"] = noteId
 			}
 		}
 
-		err := forwarder.publishMessage(command)
+		sent, err := forwarder.publishNotification(command)
 
 		if err != nil {
-			fmt.Printf("Failed to publish command to asbplayer: %v", err)
+			if sent {
+				c.Logger().Warn("Command was published to asbplayer but errors were encountered", err)
+			} else {
+				c.Logger().Error("Failed to publish command to asbplayer", err)
+			}
 		}
 
 		return responseErr
 	}
 
-	response, ok := forwarder.publishMessageAndAwaitResponse(command)
-	if !ok {
-		return echo.NewHTTPError(http.StatusInternalServerError, nil)
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), nil)
 	}
 
 	mineSubtitleResponseBody := mineSubtitleResponseBody{}
@@ -332,21 +617,33 @@ func (forwarder forwarder) handleAsbplayerLoadSubtitlesRequest(c echo.Context) e
 		return echo.NewHTTPError(http.StatusBadRequest, err)
 	}
 
-	body := map[string]interface{}{
-		"files": request.Files,
+	command := clientCommand{Command: "load-subtitles", MessageId: uuid.NewString(), Body: request}
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
 	}
 
-	if request.MediaId != "" {
-		body["mediaId"] = request.MediaId
+	c.JSONBlob(http.StatusOK, response.Body)
+	return nil
+}
+
+func (forwarder forwarder) handleAsbplayerMineSubtitleRequest(c echo.Context) error {
+	buf := new(bytes.Buffer)
+	buf.ReadFrom(c.Request().Body)
+	request := asbplayerMineSubtitleRequest{}
+	err := json.Unmarshal(buf.Bytes(), &request)
+
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, err)
 	}
 
-	command := clientCommand{Command: "load-subtitles", MessageId: uuid.NewString(), Body: body}
-	_, ok := forwarder.publishMessageAndAwaitResponse(command)
-	if !ok {
-		return echo.NewHTTPError(http.StatusInternalServerError, nil)
+	command := clientCommand{Command: "mine-subtitle", MessageId: uuid.NewString(), Body: request}
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
 	}
 
-	c.String(http.StatusOK, "")
+	c.JSONBlob(http.StatusOK, response.Body)
 	return nil
 }
 
@@ -369,20 +666,47 @@ func (forwarder forwarder) handleAsbplayerSeekRequest(c echo.Context) error {
 	}
 
 	command := clientCommand{Command: "seek-timestamp", MessageId: uuid.NewString(), Body: body}
-	_, ok := forwarder.publishMessageAndAwaitResponse(command)
-	if !ok {
-		return echo.NewHTTPError(http.StatusInternalServerError, nil)
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
 	}
 
-	c.String(http.StatusOK, "")
+	c.JSONBlob(http.StatusOK, response.Body)
 	return nil
 }
 
 func (forwarder forwarder) handleAsbplayerBoundMediaRequest(c echo.Context) error {
 	command := clientCommand{Command: "get-bound-media", MessageId: uuid.NewString(), Body: map[string]interface{}{}}
-	response, ok := forwarder.publishMessageAndAwaitResponse(command)
-	if !ok {
-		return echo.NewHTTPError(http.StatusInternalServerError, nil)
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
+	}
+
+	return c.JSONBlob(http.StatusOK, response.Body)
+}
+
+func (forwarder forwarder) handleAsbplayerMiningHistoryRequest(c echo.Context) error {
+	body := map[string]interface{}{}
+	limitStr := c.QueryParam("limit")
+	limit, err := strconv.ParseInt(limitStr, 10, 32)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("Invalid limit: %v", err.Error()))
+	}
+
+	body["limit"] = limit
+
+	if cardIds := c.QueryParam("cardIds"); cardIds != "" {
+		cardIdsSlice := strings.Split(cardIds, ",")
+		for i := range cardIdsSlice {
+			cardIdsSlice[i] = strings.TrimSpace(cardIdsSlice[i])
+		}
+		body["filter"] = map[string]any{"cardIds": cardIdsSlice}
+	}
+
+	command := clientCommand{Command: "get-mining-history", MessageId: uuid.NewString(), Body: body}
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
 	}
 
 	return c.JSONBlob(http.StatusOK, response.Body)
@@ -405,9 +729,9 @@ func (forwarder forwarder) handleAsbplayerSubtitlesRequest(c echo.Context) error
 		}
 	}
 	command := clientCommand{Command: "get-subtitles", MessageId: uuid.NewString(), Body: body}
-	response, ok := forwarder.publishMessageAndAwaitResponse(command)
-	if !ok {
-		return echo.NewHTTPError(http.StatusInternalServerError, nil)
+	response, rpcError := forwarder.publishMessageAndAwaitResponse(command)
+	if rpcError != nil {
+		return echo.NewHTTPError(httpStatusForRpcError(rpcError), rpcError.Message)
 	}
 
 	return c.JSONBlob(http.StatusOK, response.Body)
@@ -419,8 +743,10 @@ func (forwarder forwarder) registerRoutes(e *echo.Echo) {
 	e.GET("/", forwarder.handleGetRequest)
 	e.POST("/", forwarder.handlePostRequest)
 	e.POST("/asbplayer/load-subtitles", forwarder.handleAsbplayerLoadSubtitlesRequest)
+	e.POST("/asbplayer/mine-subtitle", forwarder.handleAsbplayerMineSubtitleRequest)
 	e.POST("/asbplayer/seek", forwarder.handleAsbplayerSeekRequest)
 	e.GET("/asbplayer/bound-media", forwarder.handleAsbplayerBoundMediaRequest)
+	e.GET("/asbplayer/mining-history", forwarder.handleAsbplayerMiningHistoryRequest)
 	e.GET("/asbplayer/subtitles", forwarder.handleAsbplayerSubtitlesRequest)
 	e.OPTIONS("/", forwarder.handleOptionsRequest)
 }
@@ -446,6 +772,7 @@ func main() {
 		port, ankiConnectUrl, postMineAction, interceptField, interceptValue)
 
 	e := echo.New()
+	e.Use(middleware.Recover())
 	e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
 		LogStatus:        true,
 		LogMethod:        true,

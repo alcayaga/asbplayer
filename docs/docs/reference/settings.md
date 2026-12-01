@@ -78,13 +78,21 @@ If enabled, copies the target subtitle to clipboard anytime mining action is tri
 
 ### Always use subtitle text for sentence field {#always-use-subtitle-text-for-sentence-field}
 
-When enabled, fills the Sentence field with the mined subtitle text from all tracks, even if an external application supplies different sentence text. This is useful when [mining with Yomitan](../guides/one-click-mining).
+When enabled, fills the Sentence field with the mined subtitle text from all tracks, even if an external application supplies different sentence text. This is useful when [mining with Yomitan](../guides/one-click-mining.md).
 
-### When updating last card, also update image/audio for cards that have the same subtitle text" {#update-all-cards-with-the-same-subtitle-text}
+### When updating last card, also update sentence for cards that have the same subtitle text {#update-sentence-for-cards-with-the-same-subtitle-text}
 
-When enabled, the **Update last card** mining action also updates the audio and image fields on consecutively created notes from the same subtitle line. Each preceding note keeps its sentence, word, definition, and custom fields. Matching ignores sentence markup and allows the sentence to be part of the mined subtitle context.
+When enabled, the **Update last card** mining action also replaces the Sentence field and any configured Subtitle Track 1–3 fields on consecutively created notes whose existing sentence matches the exported sentence. The update tries to preserve each note's highlighting. Track fields without exported text are left unchanged. If a subtitle field shares an Anki field with a non-subtitle field, such as Definition, the sentence update leaves that field unchanged on earlier notes.
 
-The search includes notes added within the last two Anki days and stops at the first different or missing sentence. A sentence field must be configured. This setting is disabled by default and does not affect updates to a specifically selected card.
+This setting copies the sentence selected for the current export. Enable [**Always use subtitle text for sentence field**](#always-use-subtitle-text-for-sentence-field) to use the full mined subtitle text. The [image/audio update](#update-all-cards-with-the-same-subtitle-text) is independent.
+
+Matching uses the main Sentence field, ignores sentence markup, and accepts either sentence being contained in the other, so a note containing only the first line can match a full subtitle. The search includes notes added within the last two Anki days and stops at the first different or missing sentence. A sentence field and nonempty export sentence are required, including when updating track fields. This setting is disabled by default and does not affect updates to a specifically selected card.
+
+### When updating last card, also update image/audio for cards that have the same subtitle text {#update-all-cards-with-the-same-subtitle-text}
+
+When enabled, the **Update last card** mining action also updates the audio and image fields on consecutively created notes from the same subtitle line. Each preceding note keeps its word, definition, and custom fields. Its subtitle fields are unchanged unless the [sentence update](#update-sentence-for-cards-with-the-same-subtitle-text) is also enabled. Matching ignores sentence markup and allows the sentence to be part of the mined subtitle context.
+
+The search includes notes added within the last two Anki days and stops at the first different or missing sentence. A sentence field must be configured, and the exported sentence must contain text, not just whitespace or markup. This setting is disabled by default and does not affect updates to a specifically selected card.
 
 ### Play audio while recording from local video {#play-audio-while-recording-from-local-video}
 
@@ -194,17 +202,18 @@ Keyboard shortcuts can be used to access most of asbplayer's features.
 | Move bottom subtitles down           |                  |
 | Move top subtitles up                |                  |
 | Move top subtitles down              |                  |
+| Copy current subtitle               |                  |
 
 ### <a href={new URL('?view=settings#mining-settings', project.urls.app).href}>Mining</a> keyboard shortcuts {#mining-keyboard-shortcuts}
 
-| Behavior                                                                             | Default shortcut |
-| ------------------------------------------------------------------------------------ | ---------------- |
-| Mine current subtitle                                                                | Ctrl + Shift + Z |
-| Mine current subtitle and open Anki dialog                                           | Ctrl + Shift + X |
-| Update last-created Anki card with asbplayer-captured screenshot, audio, etc.        | Ctrl + Shift + U |
-| Export card to Anki, bypassing dialog.                                               |                  |
-| Manually take screenshot, overriding the one that is automatically taken when mining | Ctrl + Shift + V |
-| Manually start/stop audio recording, even when a subtitle file is loaded.            | Ctrl + Shift + R |
+| Behavior                                                                             | Default shortcut           |
+| ------------------------------------------------------------------------------------ | -------------------------- |
+| Mine current subtitle                                                                | Ctrl + Shift + Z (website) |
+| Mine current subtitle and open Anki dialog                                           | Ctrl + Shift + X           |
+| Update last-created Anki card with asbplayer-captured screenshot, audio, etc.        | Ctrl + Shift + U           |
+| Export card to Anki, bypassing dialog.                                               |                            |
+| Manually take screenshot, overriding the one that is automatically taken when mining | Ctrl + Shift + V (website) |
+| Manually start/stop audio recording, even when a subtitle file is loaded.            | Ctrl + Shift + R (website) |
 
 ### <a href={new URL('?view=settings#playback', project.urls.app).href}>Playback</a> keyboard shortcuts {#playback-keyboard-shortcuts}
 
@@ -218,6 +227,18 @@ Keyboard shortcuts can be used to access most of asbplayer's features.
 | Toggle repeat mode              | Shift + R        |
 | Toggle when subtitles are shown |                  |
 | Cycle auto-pause resume mode    |                  |
+| Cycle through recipes forward   |                  |
+| Cycle through recipes backward  |                  |
+| Toggle recipe 1                 |                  |
+| Toggle recipe 2                 |                  |
+| Toggle recipe 3                 |                  |
+| Toggle recipe 4                 |                  |
+| Toggle recipe 5                 |                  |
+| Toggle recipe 6                 |                  |
+| Toggle recipe 7                 |                  |
+| Toggle recipe 8                 |                  |
+| Toggle recipe 9                 |                  |
+| Toggle recipe 10                |                  |
 
 ### <a href={new URL('?view=settings#playback', project.urls.app).href}>Seek</a> keyboard shortcuts {#seek-keyboard-shortcuts}
 
@@ -575,6 +596,14 @@ This setting only applies if [**Display word frequency**](#display-word-frequenc
 
 If enabled for video or subtitle list, word frequency is hidden by default and only appears when you hover over the subtitle text in the video or subtitle list respectively.
 
+### Only display word definitions on hover {#only-display-word-definitions-on-hover}
+
+:::note
+This setting only applies if [**Display word definitions**](#display-word-definitions) is enabled.
+:::
+
+If enabled for video or subtitle list, word definitions are hidden by default and only appear when you hover over the subtitle text in the video or subtitle list respectively.
+
 ### Only display pitch accent on hover {#only-display-pitch-accent-on-hover}
 
 :::note
@@ -590,6 +619,10 @@ Controls the size of word readings (furigana) in em units (% of subtitle font si
 ### Word frequency size {#word-frequency-size}
 
 Controls the size of word frequency in em units (% of subtitle font size).
+
+### Word definition size {#word-definition-size}
+
+Controls the size of word definitions in em units (% of subtitle font size).
 
 ### Pitch accent size {#pitch-accent-size}
 
@@ -676,10 +709,10 @@ Controls how an automatic pause finishes.
 - **Manual**: Playback stays paused until you resume it.
 
 - **Fixed**: Every automatic pause lasts for the same configured time.
-    - Controls [Fixed pause duration](#fixed-pause-duration) and [Resume delay after auto-pause](#resume-delay-after-auto-pause).
+  - Controls [Fixed pause duration](#fixed-pause-duration) and [Resume delay after auto-pause](#resume-delay-after-auto-pause).
 
 - **Subtitle length**: The pause duration is calculated from the subtitle's character count. Only subtitles on seekable tracks are counted, so a translation track loaded alongside the target language does not inflate the pause.
-    - Controls [Minimum pause duration](#minimum-pause-duration), [Maximum pause duration](#maximum-pause-duration), [Pause time per character](#pause-time-per-character), and [Resume delay after auto-pause](#resume-delay-after-auto-pause).
+  - Controls [Minimum pause duration](#minimum-pause-duration), [Maximum pause duration](#maximum-pause-duration), [Pause time per character](#pause-time-per-character), and [Resume delay after auto-pause](#resume-delay-after-auto-pause).
 
 ### Fixed pause duration {#fixed-pause-duration}
 
@@ -933,7 +966,7 @@ Enables the WebSocket client. Allows asbplayer to be controlled using the WebSoc
 
 ### WebSocket Server URL {#websocket-server-url}
 
-The URL of the WebSocket server to connect to when enabling the WebSocket client. Usually this would be a locally-running instance of the [pre-packaged WebSocket server](../guides/web-socket-server).
+The URL of the WebSocket server to connect to when enabling the WebSocket client. Usually this would be a locally-running instance of the [pre-packaged WebSocket server](../guides/web-socket-server.md).
 
 ### Mining history storage limit {#mining-history-storage-limit}
 

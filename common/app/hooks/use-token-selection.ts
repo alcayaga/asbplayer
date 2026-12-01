@@ -1,9 +1,11 @@
 import type { RefObject } from 'react';
 import { useCallback, useEffect, useRef } from 'react';
 import type { IndexedSubtitleModel } from '@project/common';
+import { subtitleKey, sameSubtitleText } from '@project/common/subtitle-reader/subtitle-stream';
 import {
     ASB_TOKEN_SELECTED_CLASS,
     ASB_TOKEN_START_ATTRIBUTE,
+    ASB_TOKEN_CONTAINER_CLASS,
     clearTokenSelectionInRoot,
     clearAutoPauseTokenSelectionInRoot,
     currentTokenSelectionLocation,
@@ -20,7 +22,7 @@ import { asbTrace } from '@project/common/util/log';
 let lastTokenSelectionOwner: HTMLElement | null = null; // Necessary so VideoPlayer and SubtitlePlayer can coordinate token selection focus (especially after yomitan popup)
 
 const playerContainerFor = (element: Element | null) => {
-    const container = element?.closest<HTMLElement>('.asbplayer-token-container') ?? null;
+    const container = element?.closest<HTMLElement>(`.${ASB_TOKEN_CONTAINER_CLASS}`) ?? null;
     return container === container?.ownerDocument.body ? null : container;
 };
 
@@ -108,7 +110,14 @@ export const useTokenSelection = ({
     const selectToken = useCallback(
         (target: TokenSelectionLocation, options?: SelectTokenInRootOptions) => {
             const root = rootRef.current;
-            if (root && options?.onlyIfUnselected && restorableTokenSelectionInRoot(root)) return true;
+            // Navigation owns the selection even while its destination is waiting to render.
+            if (
+                options?.onlyIfUnselected &&
+                ((pendingTokenSelectionRef.current && !pendingTokenSelectionOptionsRef.current?.autoPause) ||
+                    (root && restorableTokenSelectionInRoot(root)))
+            ) {
+                return true;
+            }
             if (!root || !selectTokenInRoot(root, target, options)) return false;
             clearPendingTokenSelection();
             lastTokenSelectionOwner = playerContainerFor(root);
@@ -193,10 +202,28 @@ export const useTokenSelection = ({
 
     useEffect(() => cancelTokenSelectionRetry, [cancelTokenSelectionRetry]);
 
+    const previousSubtitlesRef = useRef(subtitles);
     useEffect(() => {
-        const target = activeTokenSelectionRef.current;
-        if (target) requestTokenSelection(target, activeTokenSelectionOptionsRef.current);
-    }, [requestTokenSelection, subtitles]);
+        let target = activeTokenSelectionRef.current;
+        const previous = target && previousSubtitlesRef.current?.[target.subtitleIndex];
+        previousSubtitlesRef.current = subtitles;
+        if (!target) return;
+        if (previous?.source) {
+            const current = subtitles?.find((cue) => subtitleKey(cue) === subtitleKey(previous));
+            if (!current || !sameSubtitleText(previous, current)) {
+                clearTokenSelection();
+                return;
+            }
+            target = { ...target, subtitleIndex: current.index };
+            activeTokenSelectionRef.current = target;
+        }
+        const selected = rootRef.current && currentTokenSelectionLocation(subtitles, rootRef.current);
+        if (selected?.subtitleIndex === target.subtitleIndex && selected.tokenStart === target.tokenStart) {
+            clearPendingTokenSelection();
+            return;
+        }
+        requestTokenSelection(target, activeTokenSelectionOptionsRef.current);
+    }, [clearPendingTokenSelection, clearTokenSelection, requestTokenSelection, rootRef, subtitles]);
 
     useEffect(() => {
         const root = rootRef.current;

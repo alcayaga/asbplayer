@@ -19,6 +19,7 @@ import type {
     DictionaryStatisticsMessage,
     GetGlobalStateMessage,
     GetSettingsMessage,
+    GlobalStateUpdatedMessage,
     RemoveProfileMessage,
     RequestCopyHistoryMessage,
     SetActiveProfileMessage,
@@ -59,6 +60,14 @@ export default defineContentScript({
         const dictionaryStorage = new ExtensionDictionaryStorage();
         const settingsStorage = new ExtensionSettingsStorage();
         const globalStateProvider = new ExtensionGlobalStateProvider();
+
+        globalStateProvider.onUpdated((state) => {
+            const message: GlobalStateUpdatedMessage = {
+                command: 'global-state-updated',
+                state,
+            };
+            sendMessageToPlayer(message);
+        });
 
         window.addEventListener('message', (event) => {
             void (async () => {
@@ -255,9 +264,9 @@ export default defineContentScript({
                             break;
                         }
                         case 'dictionary-request-statistics-mine-sentences': {
-                            const { mediaId, indexes } =
+                            const { mediaId, subtitles, indexes } =
                                 command.message as DictionaryRequestStatisticsMineSentencesMessage;
-                            await dictionaryStorage.requestStatisticsMineSentences(mediaId, indexes);
+                            await dictionaryStorage.requestStatisticsMineSentences(mediaId, subtitles ?? indexes);
                             break;
                         }
                         case 'request-subtitles':
@@ -276,6 +285,7 @@ export default defineContentScript({
                                 response: await browser.runtime.sendMessage(command),
                                 messageId: requestCopyHistoryRequest.messageId,
                                 count: requestCopyHistoryRequest.count,
+                                cardIds: requestCopyHistoryRequest.cardIds,
                             });
                             break;
                         }

@@ -1,3 +1,4 @@
+import type { EmbeddedSubtitleDescriptor } from '@project/common/embedded-subtitles/subtitle-source';
 import type { AnkiSettings, TokenState, TokenStatus } from '@project/common/settings';
 import type { GenericParseType, OnlineSubtitleSourceConfig } from '@project/common/global-state';
 import type { TokenStatusInfo } from '@project/common/dictionary-db';
@@ -46,7 +47,18 @@ export interface Tokenization {
     error?: boolean;
 }
 
+/**
+ * One selected subtitle track. fileParts contains a single complete subtitle
+ * file or multiple fragments of that track; it never contains separate tracks.
+ * An empty array preserves an unfilled track slot. Each part keeps its own name;
+ * the first part's name is used to identify the track in the UI.
+ */
+export interface LoadableSubtitleTrack<TFilePart = File> {
+    fileParts: TFilePart[];
+}
+
 export interface SubtitleModel {
+    readonly source?: { readonly loadId: string; readonly cueId: number };
     readonly text: string;
     readonly originalText?: string;
     readonly textImage?: SubtitleTextImage;
@@ -110,6 +122,22 @@ export interface FileModel {
     readonly blobUrl: string;
     readonly playbackRate?: number;
     readonly audioTrack?: string;
+    /** Session-scoped converted prefix captured when this card was mined. */
+    readonly transcodedAudio?: TranscodedAudioModel;
+}
+
+/** Immutable converted prefix and its state at the time an audio source is captured. */
+export interface TranscodedAudioState {
+    /** The original track cannot be recorded, including before conversion emits audio. */
+    readonly required: boolean;
+    readonly audio?: Blob;
+    readonly complete: boolean;
+}
+
+export interface TranscodedAudioModel {
+    /** Absent before any converted audio has been emitted; the original track must not be used. */
+    readonly blobUrl?: string;
+    readonly complete: boolean;
 }
 
 export interface CopyHistoryItem extends CardModel {
@@ -143,7 +171,7 @@ export enum AudioErrorCode {
 
 export interface AudioModel {
     readonly base64: string;
-    readonly extension: 'webm' | 'mp3';
+    readonly extension: 'ogg' | 'webm' | 'mp3';
     readonly paddingStart: number;
     readonly paddingEnd: number;
     readonly start?: number;
@@ -152,7 +180,8 @@ export interface AudioModel {
     readonly error?: AudioErrorCode;
 }
 
-export type AnkiExportMode = 'gui' | 'updateLast' | 'updateSpecific' | 'default';
+export const ankiExportModes = ['gui', 'updateLast', 'updateSpecific', 'default'] as const;
+export type AnkiExportMode = (typeof ankiExportModes)[number];
 
 export interface AnkiDialogSettings extends AnkiSettings {
     themeType: string;
@@ -217,6 +246,10 @@ export interface AnkiUiSavedState {
 }
 
 export interface VideoDataSubtitleTrackDef {
+    /** Read complete cues as they arrive instead of waiting for the whole response. */
+    progressive?: boolean;
+    embedded?: EmbeddedSubtitleDescriptor;
+    disabledReason?: string;
     label: string;
     language?: string;
     url?: string | string[];

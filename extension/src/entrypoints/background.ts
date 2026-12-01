@@ -41,6 +41,7 @@ import type {
 } from '@project/common';
 import { PostMineAction } from '@project/common';
 import { SettingsProvider } from '@project/common/settings';
+import { toAppLanguage } from '@project/common/util/project';
 import { fetchSupportedLanguages, primeLocalization } from '@/services/localization-fetcher';
 import VideoDisappearedHandler from '@/handlers/video/video-disappeared-handler';
 import { ExtensionSettingsStorage } from '@/services/extension-settings-storage';
@@ -56,6 +57,8 @@ import PublishCardHandler from '@/handlers/asbplayerv2/publish-card-handler';
 import BulkExportCancellationHandler from '@/handlers/asbplayerv2/bulk-export-cancellation-handler';
 import BulkExportStartedHandler from '@/handlers/asbplayerv2/bulk-export-started-handler';
 import { bindWebSocketClient, unbindWebSocketClient } from '@/services/web-socket-client-binding';
+import { ExternalConnectionCoordinator } from '@/services/external-connection-coordinator';
+import { ExtensionBadgeController } from '@/services/extension-badge-controller';
 import { isFirefoxBuild } from '@/services/build-flags';
 import { CaptureStreamAudioRecorder, OffscreenAudioRecorder } from '@/services/audio-recorder-delegate';
 import RequestModelHandler from '@/handlers/mobile-overlay/request-model-handler';
@@ -82,6 +85,8 @@ import BrowserFeaturesHandler from '@/handlers/asbplayerv2/browser-features-hand
 import OpenStatisticsHandler from '@/handlers/video/open-statistics-handler';
 import StatisticsOverlayForwarderHandler from '@/handlers/statistics-overlay/statistics-overlay-forwarder-handler';
 import OpenStatisticsOverlayHandler from '@/handlers/open-statistics-overlay-handler';
+import { ExtensionCopyHistoryRepository } from '@/services/copy-history-repository';
+import { recreateContextMenuItems } from '@/services/context-menus';
 
 export default defineBackground(() => {
     const logStore = new SessionLogStorage();
@@ -103,27 +108,12 @@ export default defineBackground(() => {
     };
 
     const globalStateProvider = new ExtensionGlobalStateProvider();
+    const badgeController = new ExtensionBadgeController(browser.action || browser.browserAction);
 
-    const updateBadgeForAnnotationTutorial = () => {
-        void browser.action.setBadgeText({ text: '!' });
-        browser.storage.local.onChanged.addListener((changes) => {
-            // Hide the "!" badge when the user views the annotation tutorial
-            for (const [key, { newValue }] of Object.entries(changes)) {
-                if (key === 'ftueAnnotation' && newValue !== AnnotationTutorialState.shouldSee) {
-                    void browser.action.setBadgeText({ text: '' });
-                }
-            }
-        });
+    const updateFtueBadge = async () => {
+        const { ftueAnnotation } = await globalStateProvider.get(['ftueAnnotation']);
+        badgeController.setGlobalAlert('ftueAnnotation', ftueAnnotation === AnnotationTutorialState.shouldSee);
     };
-
-    void globalStateProvider
-        .get(['ftueAnnotation'])
-        .then((s) => {
-            if (s.ftueAnnotation === AnnotationTutorialState.shouldSee) {
-                updateBadgeForAnnotationTutorial();
-            }
-        })
-        .catch((error) => asbError('background', 'Failed to load annotation tutorial state:', error));
 
     const installListener = async (details: Browser.runtime.InstalledDetails) => {
         if (details.reason === browser.runtime.OnInstalledReason.UPDATE) {
@@ -134,20 +124,16 @@ export default defineBackground(() => {
                 const annotationTutorialState = (await globalStateProvider.get(['ftueAnnotation'])).ftueAnnotation;
                 if (annotationTutorialState === AnnotationTutorialState.hasNotSeen) {
                     await globalStateProvider.set({ ftueAnnotation: AnnotationTutorialState.shouldSee });
-                    updateBadgeForAnnotationTutorial();
+                    void updateFtueBadge();
                 }
             }
             return;
         }
 
         if (details.reason === browser.runtime.OnInstalledReason.INSTALL) {
-            // Remove subtag e.g. "en-US" is converted to "en"
-            const defaultUiLanguage = browser.i18n.getUILanguage().split('-')[0];
             const supportedLanguages = await fetchSupportedLanguages();
 
-            if (supportedLanguages.includes(defaultUiLanguage)) {
-                await settings.set({ language: defaultUiLanguage });
-            }
+            await settings.set({ language: toAppLanguage(browser.i18n.getUILanguage(), supportedLanguages) });
 
             await primeLocalization(await settings.getSingle('language'));
 
@@ -184,8 +170,27 @@ export default defineBackground(() => {
         isFirefoxBuild ? new CaptureStreamAudioRecorder() : new OffscreenAudioRecorder(settings)
     );
     const imageCapturer = new ImageCapturer(settings);
-    const cardPublisher = new CardPublisher(settings);
+    const copyHistoryRepository = new ExtensionCopyHistoryRepository(settings, tabRegistry);
+    const cardPublisher = new CardPublisher(settings, copyHistoryRepository);
     const dictionaryDB = new DictionaryDB(settings);
+    const externalConnectionCoordinator = new ExternalConnectionCoordinator({
+        globalStateProvider,
+        settings,
+        tabRegistry,
+        copyHistoryRepository,
+        badgeController,
+    });
+
+    browser.storage.local.onChanged.addListener((changes) => {
+        if ('ftueAnnotation' in changes) {
+            void updateFtueBadge();
+        }
+    });
+
+    void updateFtueBadge().catch((error) => asbError('background', 'Failed to update the extension badge:', error));
+    void externalConnectionCoordinator
+        .updateBadge()
+        .catch((error) => asbError('background', 'Failed to update the extension badge:', error));
 
     const handlers: CommandHandler[] = [
         new VideoHeartbeatHandler(tabRegistry),
@@ -212,10 +217,10 @@ export default defineBackground(() => {
         new RequestSubtitlesHandler(),
         new RequestCurrentSubtitleHandler(),
         new SaveTokenLocalHandler(),
-        new RequestCopyHistoryHandler(),
-        new SaveCopyHistoryHandler(settings),
-        new DeleteCopyHistoryHandler(settings),
-        new ClearCopyHistoryHandler(settings),
+        new RequestCopyHistoryHandler(copyHistoryRepository),
+        new SaveCopyHistoryHandler(copyHistoryRepository),
+        new DeleteCopyHistoryHandler(copyHistoryRepository),
+        new ClearCopyHistoryHandler(copyHistoryRepository),
         new PublishCardHandler(cardPublisher),
         new CardUpdatedDialogHandler(),
         new CardExportedDialogHandler(),
@@ -224,12 +229,12 @@ export default defineBackground(() => {
         new AckMessageHandler(tabRegistry),
         new AudioBase64Handler(audioRecorder),
         new UpdateMobileOverlayModelHandler(),
-        new RefreshSettingsHandler(tabRegistry, settings),
+        new RefreshSettingsHandler(tabRegistry, settings, copyHistoryRepository),
         new VideoToAsbplayerCommandForwardingHandler(tabRegistry),
         new AsbplayerToVideoCommandForwardingHandler(),
         new AsbplayerHeartbeatHandler(tabRegistry),
         new AckTabsHandler(tabRegistry),
-        new SettingsUpdatedHandler(tabRegistry, settings),
+        new SettingsUpdatedHandler(tabRegistry, settings, copyHistoryRepository),
         new OpenExtensionShortcutsHandler(),
         new ExtensionCommandsHandler(),
         new PageConfigHandler(),
@@ -259,21 +264,16 @@ export default defineBackground(() => {
         }
     });
 
-    browser.runtime.onInstalled.addListener(() => {
-        browser.contextMenus?.create({
-            id: 'load-subtitles',
-            title: browser.i18n.getMessage('contextMenuLoadSubtitles'),
-            contexts: ['page', 'video'],
-        });
+    if (isFirefoxBuild) {
+        // MV2 Firefox builds with persistent background page don't persist context menu items across
+        // browser sessions, so recreate every time this script runs.
+        recreateContextMenuItems();
+    } else {
+        browser.runtime.onInstalled.addListener(() => recreateContextMenuItems());
+        browser.runtime.onStartup.addListener(() => recreateContextMenuItems());
+    }
 
-        browser.contextMenus?.create({
-            id: 'mine-subtitle',
-            title: browser.i18n.getMessage('contextMenuMineSubtitle'),
-            contexts: ['page', 'video'],
-        });
-    });
-
-    browser.contextMenus?.onClicked.addListener((info) => {
+    browser.contextMenus?.onClicked.addListener((info, sendingTab) => {
         if (info.menuItemId === 'load-subtitles') {
             const toggleVideoSelectCommand: ExtensionToVideoCommand<ToggleVideoSelectMessage> = {
                 sender: 'asbplayer-extension-to-video',
@@ -282,34 +282,34 @@ export default defineBackground(() => {
                 },
             };
             void tabRegistry.publishCommandToVideoElementTabs((tab): ExtensionToVideoCommand<Message> | undefined => {
-                if (info.pageUrl !== tab.url) {
+                if (sendingTab?.id !== tab.id) {
                     return undefined;
                 }
 
                 return toggleVideoSelectCommand;
             });
         } else if (info.menuItemId === 'mine-subtitle') {
-            void tabRegistry.publishCommandToVideoElements(
-                (videoElement): ExtensionToVideoCommand<Message> | undefined => {
-                    if (info.srcUrl !== undefined && videoElement.src !== info.srcUrl) {
-                        return undefined;
-                    }
+            void tabRegistry.videoElements().then((videoElements) => {
+                const videoElementsInTab = videoElements.filter((v) => v.tab.id === sendingTab?.id && v.synced);
 
-                    if (info.srcUrl === undefined && info.pageUrl !== videoElement.tab.url) {
-                        return undefined;
-                    }
-
-                    const copySubtitleCommand: ExtensionToVideoCommand<CopySubtitleMessage> = {
-                        sender: 'asbplayer-extension-to-video',
-                        message: {
-                            command: 'copy-subtitle',
-                            postMineAction: PostMineAction.showAnkiDialog,
-                        },
-                        src: videoElement.src,
-                    };
-                    return copySubtitleCommand;
+                if (videoElementsInTab.length === 0) {
+                    return;
                 }
-            );
+
+                // Unreliable targeting, not all videos have a real src string and not all right clicks
+                // actually hit the video element the user aimed at.
+                const targetVideoElement =
+                    videoElementsInTab.find((v) => !info.srcUrl || info.srcUrl === v.realSrc) ?? videoElementsInTab[0];
+
+                void browser.tabs.sendMessage(targetVideoElement.tab.id, {
+                    sender: 'asbplayer-extension-to-video',
+                    message: {
+                        command: 'copy-subtitle',
+                        postMineAction: PostMineAction.showAnkiDialog,
+                    },
+                    src: targetVideoElement.src,
+                } satisfies ExtensionToVideoCommand<CopySubtitleMessage>);
+            });
         }
     });
 
@@ -493,7 +493,7 @@ export default defineBackground(() => {
             .getSingle('webSocketClientEnabled')
             .then(async (webSocketClientEnabled) => {
                 if (webSocketClientEnabled) {
-                    await bindWebSocketClient(settings, tabRegistry);
+                    await bindWebSocketClient(settings, tabRegistry, copyHistoryRepository);
                 } else {
                     unbindWebSocketClient();
                 }

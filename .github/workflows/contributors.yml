@@ -3,7 +3,7 @@ name: Contributors
 on:
     pull_request_target:
         branches: main
-        types: [opened, synchronize, reopened, edited]
+        types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
     contents: read
@@ -21,7 +21,7 @@ jobs:
 
             - uses: actions/setup-node@v7
               with:
-                  node-version: 22
+                  node-version-file: '.nvmrc'
 
             - name: Fetch pull request commits
               run: |

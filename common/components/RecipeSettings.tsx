@@ -1,4 +1,4 @@
-import project from '@project/common/project';
+import { docsUrl } from '@project/common/util/project';
 import {
     maximumRecipeNameLength,
     activeRecipe,
@@ -16,34 +16,33 @@ import type { AsbplayerSettings, Recipe, RecipeSettings as Settings } from '@pro
 import React, { useEffect, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import DOMPurify from 'dompurify';
-import {
-    Alert,
-    Box,
-    Button,
-    ButtonGroup,
-    Checkbox,
-    Dialog,
-    DialogActions,
-    DialogContent,
-    DialogTitle,
-    FormControlLabel,
-    FormHelperText,
-    Link,
-    Stack,
-    TextField,
-    Typography,
-} from '@mui/material';
+import Alert from '@mui/material/Alert';
+import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
+import ButtonGroup from '@mui/material/ButtonGroup';
+import Checkbox from '@mui/material/Checkbox';
+import Dialog from '@mui/material/Dialog';
+import DialogActions from '@mui/material/DialogActions';
+import DialogContent from '@mui/material/DialogContent';
+import DialogTitle from '@mui/material/DialogTitle';
+import FormControlLabel from '@mui/material/FormControlLabel';
+import FormHelperText from '@mui/material/FormHelperText';
+import IconButton from '@mui/material/IconButton';
+import Link from '@mui/material/Link';
+import Stack from '@mui/material/Stack';
+import TextField from '@mui/material/TextField';
+import Typography from '@mui/material/Typography';
 import EditIcon from '@mui/icons-material/Edit';
 import SaveIcon from '@mui/icons-material/Save';
 import UploadIcon from '@mui/icons-material/Upload';
 import CloseIcon from '@mui/icons-material/Close';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
-import IconButton from '@mui/material/IconButton';
 
 import { PlayMode } from '@project/common';
 import RecipeSelect from '@project/common/components/RecipeSelect';
 import RecipeSummary from '@project/common/components/RecipeSummary';
 import NoWrapButton from '@project/common/components/NoWrapButton';
+import useConfirmation from '@project/common/hooks/use-confirmation';
 import { playbackModeLabelLocKey } from '@project/common/playback/controllers/playback-mode-controller';
 
 interface Props {
@@ -88,7 +87,15 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
     const [nameDirty, setNameDirty] = useState(false);
     const [paste, setPaste] = useState('');
     const [pasteError, setPasteError] = useState(false);
-    const [confirmDelete, setConfirmDelete] = useState(false);
+    const {
+        confirming: confirmingDelete,
+        confirm: confirmDelete,
+        reset: resetDeleteConfirmation,
+    } = useConfirmation(() => {
+        if (viewId === undefined) return;
+        onSettingsChanged(deleteRecipe(settings, viewId));
+        close();
+    });
     useEffect(() => {
         const importFromUrl = () => {
             const url = new URL(window.location.href);
@@ -100,7 +107,7 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
             setPreview(recipe);
             setPaste('');
             setPasteError(!recipe);
-            setConfirmDelete(false);
+            resetDeleteConfirmation();
             params.delete('recipe');
             const remaining = params.toString();
             url.hash = remaining ? `${section}?${remaining}` : section;
@@ -113,7 +120,7 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
             window.removeEventListener('hashchange', importFromUrl);
             window.removeEventListener('popstate', importFromUrl);
         };
-    }, []);
+    }, [resetDeleteConfirmation]);
     const parseImport = (text: string) => {
         setPaste(text);
         const recipe = parseRecipe(text);
@@ -133,7 +140,7 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
     const close = () => {
         setDialog(undefined);
         setPreview(undefined);
-        setConfirmDelete(false);
+        resetDeleteConfirmation();
     };
     const save = () => {
         const valid = normalizeRecipe(preview);
@@ -208,7 +215,7 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
                         components={{
                             docs: (
                                 <Link
-                                    href={`${project.urls.docs}/docs/guides/recipes`}
+                                    href={docsUrl(settings.language, 'docs/guides/recipes')}
                                     target="_blank"
                                     rel="noreferrer"
                                 />
@@ -362,11 +369,6 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
                                         <ContentCopyIcon fontSize="small" />
                                     </IconButton>
                                 </Stack>
-                                {confirmDelete && (
-                                    <Alert severity="warning">
-                                        {t('recipes.confirmDelete', { name: preview.name })}
-                                    </Alert>
-                                )}
                             </>
                         )}
                         <Stack direction="row" justifyContent="flex-end" spacing={1} useFlexGap flexWrap="wrap">
@@ -380,18 +382,8 @@ export default function RecipeSettings({ settings, onSettingsChanged, children }
                                 </Button>
                             )}
                             {dialog === 'view' && (
-                                <Button
-                                    color="error"
-                                    onClick={() => {
-                                        if (!confirmDelete) {
-                                            setConfirmDelete(true);
-                                        } else if (viewId !== undefined) {
-                                            onSettingsChanged(deleteRecipe(settings, viewId));
-                                            close();
-                                        }
-                                    }}
-                                >
-                                    {t('action.delete')}
+                                <Button color="error" onClick={confirmDelete}>
+                                    {t(confirmingDelete ? 'action.confirm' : 'action.delete')}
                                 </Button>
                             )}
                             <Button onClick={close}>{t(dialog === 'view' ? 'action.close' : 'action.cancel')}</Button>

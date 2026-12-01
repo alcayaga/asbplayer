@@ -11,6 +11,7 @@ import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next';
 import makeStyles from '@mui/styles/makeStyles';
 import type { SubtitleModel, CardModel, AnkiExportMode } from '@project/common';
+import { useClampTimestampInterval } from '@project/common/hooks/use-clamp-timestamp-interval';
 import { MediaFragment } from '@project/common';
 import type { AnkiSettings, Profile } from '@project/common/settings';
 import { sortedAnkiFieldModels } from '@project/common/settings';
@@ -47,7 +48,7 @@ import MiniProfileSelector from '@project/common/components/MiniProfileSelector'
 import Alert from '@mui/material/Alert';
 import { isMacOs } from '@project/common/device-detection/mac';
 import AnkiDialogButton from '@project/common/components/AnkiDialogButton';
-import type { Theme } from '@mui/material';
+import type { Theme } from '@mui/material/styles';
 import TutorialBubble from '@project/common/components/TutorialBubble';
 import AnkiDialogTutorialBubble from '@project/common/components/AnkiDialogTutorialBubble';
 import CardSelectView from '@project/common/components/CardSelectView';
@@ -314,8 +315,7 @@ const AnkiDialog = ({
     }, [settings.tags]);
 
     useEffect(() => {
-        const timestampInterval =
-            initialSelectedTimestampInterval || [card.subtitle.start, card.subtitle.end] || undefined;
+        const timestampInterval = initialSelectedTimestampInterval || [card.subtitle.start, card.subtitle.end];
         const timestampBoundaryInterval =
             boundaryIntervalFromCard(card.subtitle, card.surroundingSubtitles) || undefined;
         const selectedSubtitles =
@@ -332,7 +332,7 @@ const AnkiDialog = ({
         setInitialTimestampInterval(forceInitialTimestampInterval || timestampInterval);
         setLastAppliedTimestampIntervalToText(initialLastAppliedTimestampIntervalToText || timestampInterval);
         setLastAppliedTimestampIntervalToAudio(initialLastAppliedTimestampIntervalToAudio || timestampInterval);
-        setTimestampBoundaryInterval(forceTimestampBoundaryInterval ?? timestampBoundaryInterval);
+        setTimestampBoundaryInterval(forceTimestampBoundaryInterval || timestampBoundaryInterval);
         setInitialTimestampBoundaryInterval(timestampBoundaryInterval);
     }, [
         card.subtitle,
@@ -355,6 +355,16 @@ const AnkiDialog = ({
             ),
         [card, settings.audioPaddingStart, settings.audioPaddingEnd, settings.recordWithAudioPlayback]
     );
+
+    const clampTimestampInterval = useClampTimestampInterval({
+        open,
+        audioClip: initialAudioClip,
+        source: card.audio ? undefined : card.file?.transcodedAudio,
+    });
+    const boundedInterval = timestampBoundaryInterval && clampTimestampInterval(timestampBoundaryInterval);
+    const sliderBoundaryInterval =
+        boundedInterval && boundedInterval[0] < boundedInterval[1] ? boundedInterval : undefined;
+    const sliderInterval = timestampInterval && clampTimestampInterval(timestampInterval);
 
     useEffect(() => {
         if (!initialAudioClip) {
@@ -544,7 +554,7 @@ const AnkiDialog = ({
 
     const handleTimestampIntervalChange = useCallback(
         (_: unknown, newValue: number | number[]) => {
-            const newTimestampInterval = newValue as number[];
+            const newTimestampInterval = clampTimestampInterval(newValue as number[]);
             setTimestampInterval(newTimestampInterval);
             const selectedSubtitles = card.surroundingSubtitles.filter((s) =>
                 subtitleIntersectsTimeInterval(s, newTimestampInterval)
@@ -557,7 +567,7 @@ const AnkiDialog = ({
                 setLastAppliedTimestampIntervalToAudio(newTimestampInterval);
             }
         },
-        [card.surroundingSubtitles, audioClip, onRerecord, applyTimestampIntervalToAllTracks]
+        [card.surroundingSubtitles, audioClip, onRerecord, applyTimestampIntervalToAllTracks, clampTimestampInterval]
     );
 
     const handleResetTimestampInterval = useCallback(() => {
@@ -565,23 +575,25 @@ const AnkiDialog = ({
             return;
         }
 
+        const resetInterval = initialTimestampInterval && clampTimestampInterval(initialTimestampInterval);
         const selectedSubtitles =
-            initialTimestampInterval == undefined
+            resetInterval === undefined
                 ? []
-                : card.surroundingSubtitles.filter((s) => subtitleIntersectsTimeInterval(s, initialTimestampInterval));
+                : card.surroundingSubtitles.filter((s) => subtitleIntersectsTimeInterval(s, resetInterval));
         setSelectedSubtitles(selectedSubtitles);
-        setTimestampInterval(initialTimestampInterval);
+        setTimestampInterval(resetInterval);
         setTimestampBoundaryInterval(initialTimestampBoundaryInterval);
 
-        if (initialTimestampInterval !== undefined) {
-            applyTimestampIntervalToAllTracks(initialTimestampInterval, true);
-            setLastAppliedTimestampIntervalToText(initialTimestampInterval);
+        if (resetInterval !== undefined) {
+            applyTimestampIntervalToAllTracks(resetInterval, true);
+            setLastAppliedTimestampIntervalToText(resetInterval);
         }
     }, [
         initialTimestampInterval,
         initialTimestampBoundaryInterval,
         card.surroundingSubtitles,
         applyTimestampIntervalToAllTracks,
+        clampTimestampInterval,
     ]);
 
     const handleZoomInTimestampInterval = useCallback(() => {
@@ -589,33 +601,28 @@ const AnkiDialog = ({
             return;
         }
 
-        const newMin = (timestampBoundaryInterval[0] + timestampInterval[0]) / 2;
-        const newMax = (timestampBoundaryInterval[1] + timestampInterval[1]) / 2;
+        const boundary = clampTimestampInterval(timestampBoundaryInterval);
+        const interval = clampTimestampInterval(timestampInterval);
+        const newMin = (boundary[0] + interval[0]) / 2;
+        const newMax = (boundary[1] + interval[1]) / 2;
         const newTimestampBoundaryInterval = [newMin, newMax];
         setTimestampBoundaryInterval(newTimestampBoundaryInterval);
-    }, [timestampBoundaryInterval, timestampInterval]);
+    }, [timestampBoundaryInterval, timestampInterval, clampTimestampInterval]);
 
     const handleZoomOutTimestampInterval = useCallback(() => {
         if (!timestampBoundaryInterval || !timestampInterval) {
             return;
         }
 
-        const currentLength = timestampBoundaryInterval[1] - timestampBoundaryInterval[0];
+        const boundary = clampTimestampInterval(timestampBoundaryInterval);
+        const interval = clampTimestampInterval(timestampInterval);
+        const currentLength = boundary[1] - boundary[0];
         const minimumChange = currentLength / 4;
-        const newMin = Math.max(
-            0,
-            Math.min(
-                timestampBoundaryInterval[0] - minimumChange,
-                2 * timestampBoundaryInterval[0] - timestampInterval[0]
-            )
-        );
-        const newMax = Math.max(
-            timestampBoundaryInterval[1] + minimumChange,
-            2 * timestampBoundaryInterval[1] - timestampInterval[1]
-        );
-        const newTimestampBoundaryInterval = [newMin, newMax];
+        const newMin = Math.max(0, Math.min(boundary[0] - minimumChange, 2 * boundary[0] - interval[0]));
+        const newMax = Math.max(boundary[1] + minimumChange, 2 * boundary[1] - interval[1]);
+        const newTimestampBoundaryInterval = clampTimestampInterval([newMin, newMax]);
         setTimestampBoundaryInterval(newTimestampBoundaryInterval);
-    }, [timestampBoundaryInterval, timestampInterval]);
+    }, [timestampBoundaryInterval, timestampInterval, clampTimestampInterval]);
 
     const handleCopyImageToClipboard = useCallback(
         async (e: React.MouseEvent<HTMLButtonElement, MouseEvent>) => {
@@ -641,6 +648,7 @@ const AnkiDialog = ({
         if (!open) {
             audioClip?.stop();
         }
+        return () => audioClip?.stop();
     }, [open, audioClip]);
 
     const handleSentenceTextChange = useCallback((text: string) => {
@@ -921,12 +929,12 @@ const AnkiDialog = ({
                             items={tags}
                             onItemsChange={setTags}
                         />
-                        {timestampInterval && timestampBoundaryInterval && (
+                        {sliderInterval && sliderBoundaryInterval && (
                             <Grid container direction="row" spacing={1} alignItems="center">
                                 <Grid item style={{ flexGrow: 1 }}>
                                     <SubtitleTimeline
-                                        boundaryInterval={timestampBoundaryInterval}
-                                        timestampInterval={timestampInterval}
+                                        boundaryInterval={sliderBoundaryInterval}
+                                        timestampInterval={sliderInterval}
                                         subtitles={card.surroundingSubtitles}
                                         onChange={handleTimestampIntervalChange}
                                     />
